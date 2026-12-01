@@ -48,10 +48,30 @@ void speaker_sound_ok(){
 }
 
 void speaker_sound_panic(){
-    speaker_beep(400);
+    speaker_beep(600);
     interrupt_safe_wait(7);
 
-    speaker_beep(200);
+    speaker_beep(400);
+    interrupt_safe_wait(7);
+    speaker_stop();
+}
+
+void speaker_sound_assert(){
+
+    speaker_beep(100);
+    interrupt_safe_wait(5);
+    speaker_stop();
+    interrupt_safe_wait(5);
+
+    speaker_beep(100);
+    interrupt_safe_wait(5);
+    speaker_stop();
+    speaker_beep(100);
+
+}
+
+void speaker_sound_halt(){
+    speaker_beep(500);
     interrupt_safe_wait(7);
     speaker_stop();
 }
@@ -79,20 +99,9 @@ void speaker_warning(){
 
 void speaker_error(){
     
-    speaker_beep(50);
-    sleep_ms(200);
+    speaker_beep(700);
+    sleep_ms(100);
     speaker_stop();
-    sleep_ms(200);
-
-    speaker_beep(50);
-    sleep_ms(200);
-    speaker_stop();
-
-    sleep_ms(200);
-    speaker_beep(50);
-    sleep_ms(200);
-    speaker_stop();
-    
 }
 
 void SpeakerBlip(){

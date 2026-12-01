@@ -2,10 +2,13 @@
 #define PS2_MOUSE_H
     #include "types.h"
 
+    #define MOUSE_BTN_LEFT   (1 << 0)
+    #define MOUSE_BTN_RIGHT  (1 << 1)
+    #define MOUSE_BTN_MIDDLE (1 << 2)
+    #define MOUSE_BTN_4      (1 << 3)
+    #define MOUSE_BTN_5      (1 << 4)
+
     void mouse_init();
     void mouse_irq_handler();
-    void mouse_get_position(int* x, int* y);
-
-    extern const int mouse_max_x;
-    extern const int mouse_max_y;
+    
 #endif

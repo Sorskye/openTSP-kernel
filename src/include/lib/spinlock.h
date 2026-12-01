@@ -2,7 +2,7 @@
 #ifndef SPINLOCK_H
 #define SPINLOCK_H
 
-#include "task.h";
+#include "task.h"
 
 typedef struct {
     volatile int locked;
