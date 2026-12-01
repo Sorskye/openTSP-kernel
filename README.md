@@ -6,13 +6,13 @@ This README describes the behavior wired into the top-level build and current ke
 
 ## At A Glance
 
-- Target: 32-bit i686, Multiboot 1, freestanding C (GNU99) and NASM assembly.
+- Target: 32-bit i686, Multiboot 2, freestanding C (GNU99) and NASM assembly.
 - Bootloader: GRUB, normally via a generated bootable ISO.
 - Kernel image: `kernel.elf`, linked as a higher-half kernel at `0xC0000000`, with physical load addresses beginning at 1 MiB.
 - Early paging: 4 KiB pages; bootstrap tables identity-map and higher-half-map the first 64 MiB.
 - Main user interface: one framebuffer-backed graphical screen with a text terminal drawn by a kernel compositor. This is not yet a functioning desktop/window manager.
 - Filesystem at boot: an in-memory RAM filesystem reconstructed from a GRUB module named `tmpfs`; it is not a disk filesystem and does not persist changes across reboot.
-- Initial user program: `/bin/bash.elf`, loaded as a static ELF32 executable if that path exists in the supplied filesystem image.
+- Initial user program: `/bin/bash`, loaded as a static ELF32 executable if that path exists in the supplied filesystem image.
 - Current kernel version constants: `1.4`, codename `HEXA`; the ISO target is separately named `openTSP-0.1.4.iso`. Version strings in older user programs and filesystem artifacts may not match.
 
 ## Build And Run
@@ -44,7 +44,7 @@ That sub-build may configure/build the bundled Newlib source on the host. It pro
 - **Ctrl+Alt+R** requests an immediate PC reset by writing `0xFE` to the keyboard controller command port. The source comment says Ctrl+Alt+Delete, but the implemented key check is **R**, not Delete. This is a hardware reset request, not a clean shutdown; buffered data is lost.
 - On the fatal-error screen, press **R** by itself to request the same reset.
 - On the fatal-error screen, press **Tab** to turn off the PC speaker.
-- **F1** attempts to print `hello!`; the kernel printf path only writes for a task with a TTY, and the keyboard worker is not assigned one, so this may produce no visible output.
+- **F1** Halts the kernel in the debugger
 - **Right Alt+1** raises the PIT's recorded frequency by 5 Hz. **Right Alt+2** lowers it by 5 Hz. This is a debug control, not a calibrated clock setting; the initial rate is 2 Hz, so lowering it immediately underflows an unsigned value.
 - The PS/2 keyboard path recognizes a small Set-1-style key map. Character input is line-buffered by the TTY, echoed, and sent to the active terminal. There is no terminal-switching shortcut wired up.
 
@@ -58,21 +58,11 @@ Implemented shell syntax includes simple `NAME=value` assignments, `$NAME` and `
 
 The parser recognizes `<`, `>`, and `>>` redirections for built-ins. Redirection is not a dependable file-editing facility: filesystem creation, truncation, append, relative-path, and access-mode handling are incomplete. Shell variables are internal to the shell; `export` marks them for an environment array, but that array is currently only scaffolding for external execution.
 
-A built-in-only session can look like this:
 
-```sh
-pwd
-NAME=world
-echo "hello, $NAME"
-false || echo "the right side runs after failure"
-test "$NAME" = world && echo "comparison succeeded"
-cd /sys
-pwd
 ```
+relative paths and external programs now work and can be used in bash
 
-Use absolute paths when opening, sourcing, or redirecting files; VFS relative-path lookup does not consistently follow the directory shown by the prompt. Commands in this example exercise shell parsing and built-ins only; they do not demonstrate external program execution.
-
-Not implemented: running external programs, pipes, background jobs, `if`/`while`/`for`, globbing, command substitution, and a complete POSIX shell grammar. `PATH` is initialized to `/bin`, but is not used because `external_command()` always reports that launching programs is unimplemented. Thus the presence of other ELF files in the image does not mean they can be launched from the prompt.
+Not implemented:  pipes, background jobs, `if`/`while`/`for`, globbing, command substitution, and a complete POSIX shell grammar. `PATH` is initialized to `/bin`
 
 ### Fatal Errors
 
@@ -127,9 +117,14 @@ The intended i386 syscall convention is the number in `EAX`, arguments in `EBX`,
 | 8 | `lseek(fd, offset, whence)` | Implemented for regular files |
 | 12 | `brk(address)` | Basic heap-break update; pages are demand allocated |
 | 24 | `yield()` | Requests a schedule via software interrupt |
+| 57 | `fork()
+| 59 | `execve()
 | 60 | `exit(status)` | Marks tasks exited; status/reaping are incomplete |
+| 61 | `wait4()
 | 79 | `getcwd(buffer, size)` | Implemented with path/pointer caveats |
 | 80 | `chdir(path)` | Implemented with path/pointer caveats |
+|141 | `getdents()`
+
 
 The kernel ELF loader accepts little-endian ELF32 `ET_EXEC` files for `EM_386`, and loads `PT_LOAD` segments. It is not a dynamic linker and does not implement relocations, shared libraries, ELF permissions/execute protection, or a complete validation pass. The user CRT calls `main()` and then `exit()`, but the kernel does not build a proper initial argument/environment stack. libc stubs for `fork`, `execve`, `wait`, `kill`, and other POSIX operations are placeholders or return errors; they are not kernel services.
 
