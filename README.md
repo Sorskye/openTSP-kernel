@@ -1,4 +1,4 @@
-# openTSP
+# openTSP 0.1.4 pre-release
 
 openTSP is a hobby operating-system project for learning and experimentation. It is an early, incomplete 32-bit x86 kernel, not a dependable general-purpose OS. The code contains known bugs, unsafe shortcuts, missing cleanup, unfinished drivers, stale artifacts, and security failures. Expect crashes, corrupted state, boot failures, and behavior that changes with the build or emulator. Do not use it for important data, security-sensitive work, or as a model for production kernel design.
 
