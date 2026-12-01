@@ -14,6 +14,7 @@
 #include "TSS.h"
 #include "syscall.h"
 
+
 #include "main.h"
 
 static bool DEBUG_INIT = false;
@@ -35,6 +36,8 @@ static uint32_t FB_Pitch = 0;
 
 static psf_font_t Font = {0};
 static volatile uint32_t panic_active = 0;
+
+static volatile uint64_t page_faults = 0;
 
 static struct color_rgba BugCheckFontColor = {
     .r = 255,
@@ -64,11 +67,104 @@ static struct color_rgba DebugBGColor = {
     .b = 00,
 };
 
+// fix this up PLEASE
+int interrupts_disabled(void)
+{
+    unsigned int flags;
+    __asm__ volatile ("pushfl; popl %0" : "=r"(flags));
+    return !(flags & (1u << 9));   /* IF is bit 9 of EFLAGS */
+}
+
+void debug_register_page_fault(){
+    page_faults++;
+    return;
+}
+
+static void debug_copy_forward(void *dst, const void *src, size_t size)
+{
+    uint32_t words = size / sizeof(uint32_t);
+    uint32_t *dst_words = dst;
+    const uint32_t *src_words = src;
+
+    __asm__ volatile ("cld; rep movsl"
+        : "+D"(dst_words), "+S"(src_words), "+c"(words)
+        :
+        : "memory", "cc");
+
+    size_t tail_size = size & (sizeof(uint32_t) - 1);
+    if (tail_size) {
+        uint8_t *dst_bytes = (uint8_t *)dst_words;
+        const uint8_t *src_bytes = (const uint8_t *)src_words;
+        __asm__ volatile ("cld; rep movsb"
+            : "+D"(dst_bytes), "+S"(src_bytes), "+c"(tail_size)
+            :
+            : "memory", "cc");
+    }
+}
+
+#define DEBUG_FONT_SCALE 1u
+
+static uint32_t debug_font_width(void)
+{
+    return Font.width * DEBUG_FONT_SCALE;
+}
+
+static uint32_t debug_font_height(void)
+{
+    return Font.height * DEBUG_FONT_SCALE;
+}
+
+static void debug_scroll_image_one_line(struct image *image,
+                                        struct color_rgba background,
+                                        uint32_t scroll_height)
+{
+    if (!image || !image->addr || !scroll_height)
+        return;
+
+    if (scroll_height >= image->height) {
+        image_clear(image, background);
+        return;
+    }
+
+    size_t scroll_bytes = (size_t)scroll_height * image->pitch;
+    size_t move_bytes = (size_t)(image->height - scroll_height) * image->pitch;
+    debug_copy_forward(image->addr, (uint8_t *)image->addr + scroll_bytes,
+                       move_bytes);
+
+    uint32_t clear_start = image->height - scroll_height;
+    for (uint32_t y = clear_start; y < image->height; y++) {
+        for (uint32_t x = 0; x < image->width; x++)
+            image_put_pixel(image, x, y, background);
+    }
+}
+
+static void bugcheck_advance_line(void)
+{
+    uint32_t cell_height = debug_font_height();
+    if (!cell_height)
+        return;
+
+    uint32_t rows = FB_Height / cell_height;
+    BugCheckCursorX = 0;
+    if (!rows) {
+        BugCheckCursorY = 0;
+        return;
+    }
+
+    if (BugCheckCursorY + 1 < rows) {
+        BugCheckCursorY++;
+        return;
+    }
+
+    debug_scroll_image_one_line(&BugCheckImage, BugCheckBGColor, cell_height);
+    BugCheckCursorY = rows - 1;
+}
+
 
 void init_debug(const char* font_path)
 {
     HardwareBuffer = get_framebuffer();
-    serial_print("debug fb at 0x%x",HardwareBuffer);
+    serial_print("[DBG] debug framebuffer at 0x%x",HardwareBuffer);
     FB_Width = HardwareBuffer.width;
     FB_Height = HardwareBuffer.height;
     FB_FMT = HardwareBuffer.fmt;
@@ -82,12 +178,12 @@ void init_debug(const char* font_path)
 
     uint8_t psf_loaded = load_psf1_font(&Font, font_path);
 
-    if (FB_Width <= 0 && FB_Height <= 0){
-        serial_print("[!!!] failed to setup visual debugger: framebuffer too small (x%d y%d)\n",FB_Width, FB_Height);
+    if (!FB_Width || !FB_Height){
+        serial_print("[DBG] (ERROR) failed to setup visual debugger: framebuffer too small (x%d y%d)\n",FB_Width, FB_Height);
     }
 
     if(psf_loaded != 1){
-        serial_print("[!!!] failed to setup visual debugger: psf failed to load\n");
+        serial_print("[DBG] (ERROR) failed to setup visual debugger: psf failed to load\n");
     }
     
     DEBUG_INIT = true;
@@ -95,13 +191,11 @@ void init_debug(const char* font_path)
     return;
 }
 
-BOOT void KeHaltBS(){
-    while (true){
-        asm volatile ("hlt");
-    }
-}
+
 
 void KeHalt(){
+    asm volatile ("cli");
+    speaker_sound_halt();
     while (true){
         asm volatile ("hlt");
     }
@@ -229,19 +323,32 @@ void BugCheckPrintf(const char *fmt, ...) {
     serial_print(out);
 
     // dont write to screen if debugger is not initialized
-    if(!DEBUG_INIT){
+    if(!DEBUG_INIT || !BugCheckImage.addr || !Font.width || !Font.height){
         return;
     }
+
+    uint32_t cell_width = debug_font_width();
+    uint32_t cell_height = debug_font_height();
+    uint32_t columns = FB_Width / cell_width;
+    if (!columns || !cell_height || cell_height > FB_Height)
+        return;
     
     for (int i = 0; out[i] != '\0'; i++){
         char c = out[i];
         if (c == '\n'){
-            BugCheckCursorX = 1;
-            BugCheckCursorY++;
-        }else{
-            draw_psf1_char(BugCheckImage, &Font, (BugCheckCursorX * Font.width), (BugCheckCursorY * Font.height), c, BugCheckFontColor);
-            BugCheckCursorX++;
+            bugcheck_advance_line();
+            continue;
         }
+
+        if (BugCheckCursorX >= columns)
+            bugcheck_advance_line();
+
+        draw_psf1_char_scaled(BugCheckImage, &Font,
+                              (int)(BugCheckCursorX * cell_width),
+                              (int)(BugCheckCursorY * cell_height), c,
+                              DEBUG_FONT_SCALE, DEBUG_FONT_SCALE,
+                              BugCheckFontColor);
+        BugCheckCursorX++;
        
     }
 
@@ -250,31 +357,17 @@ void BugCheckPrintf(const char *fmt, ...) {
 
 static void debug_scroll_one_line(void)
 {
-    uint32_t scroll_height = Font.height;
-
-    if (scroll_height >= FB_Height) {
-        image_clear(&DebugImage, DebugBGColor);
-        return;
-    }
-
-    uint32_t clear_y = FB_Height - scroll_height;
-
-    memmove(DebugImage.addr,
-            (uint8_t *)DebugImage.addr + scroll_height * DebugImage.pitch,
-            (FB_Height - scroll_height) * DebugImage.pitch);
-
-    for (uint32_t y = clear_y; y < FB_Height; y++) {
-        for (uint32_t x = 0; x < FB_Width; x++) {
-            image_put_pixel(&DebugImage, x, y, DebugBGColor);
-        }
-    }
+    debug_scroll_image_one_line(&DebugImage, DebugBGColor, debug_font_height());
 }
 
 static void debug_advance_line(void)
 {
-    uint32_t rows = FB_Height / Font.height;
+    uint32_t rows = FB_Height / debug_font_height();
 
     DebugCursorX = 0;
+    if (!rows)
+        return;
+
     if (DebugCursorY + 1 < rows) {
         DebugCursorY++;
         return;
@@ -286,11 +379,13 @@ static void debug_advance_line(void)
 
 void DebugPutChar(char c){
     if (!DEBUG_INIT || !DebugImage.addr || !Font.width || !Font.height ||
-        Font.height > FB_Height) {
+        debug_font_height() > FB_Height) {
         return;
     }
 
-    uint32_t columns = FB_Width / Font.width;
+    uint32_t cell_width = debug_font_width();
+    uint32_t cell_height = debug_font_height();
+    uint32_t columns = FB_Width / cell_width;
     if (!columns || !FB_Height) {
         return;
     }
@@ -304,8 +399,9 @@ void DebugPutChar(char c){
         debug_advance_line();
     }
 
-    draw_psf1_char(DebugImage, &Font, DebugCursorX * Font.width,
-                   DebugCursorY * Font.height, c, DebugFontColor);
+    draw_psf1_char_scaled(DebugImage, &Font, DebugCursorX * cell_width,
+                          DebugCursorY * cell_height, (uint8_t)c,
+                          DEBUG_FONT_SCALE, DEBUG_FONT_SCALE, DebugFontColor);
     DebugCursorX++;
 }
 
@@ -548,6 +644,9 @@ void KeBugCheck(uint32_t code, char* caller_msg, cpu_regs_with_int_code_t *regs)
         print_stack_trace(regs);
         PrintPageData(regs->intNum, regs->errCode);
     }
+
+    BugCheckPrintf("runtime page faults: %d\n", page_faults);
+
 
 
     BugCheckPrintf("\n");

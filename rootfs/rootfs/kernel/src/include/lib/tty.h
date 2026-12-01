@@ -5,6 +5,7 @@
 #include "types.h"
 #include "spinlock.h"
 #include "inputsink.h"
+#include "ufs.h"
 
 #define TTY_INPUT_BUFF_SIZE 1024
 #define TTY_OUTPUT_BUFF_SIZE 1024
@@ -37,10 +38,12 @@ typedef struct tty{
     spinlock_t raw_input_lock;
     spinlock_t input_lock;
     spinlock_t output_lock;
+
+    struct inode *tty_inode;
 } tty_t;
 
 
-
+void tty_input_char(tty_t *tty, char c);
 void tty_write(tty_t* tty, const char c);
 void tty_write_line(tty_t* tty, const char* string);
 char tty_read(tty_t* tty);

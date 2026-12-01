@@ -10,6 +10,7 @@
 #include "debug.h"
 #include "main.h"
 
+
 // kernel heap (available at bootstrap and higher half)
 // gets redefined to higher half in vmm_init
 vheap_t kheap;
@@ -31,9 +32,67 @@ volatile uint32_t supervisor_vm_start = 0xC0000000;
 #define BOOT_FRAMEBUFFER_VIRT 0xC2000000U
 #define PHYS_MAP_BASE        0xE0000000U
 
+#define MAX_KERNEL_RESERVED_RANGES 4
+
+typedef struct {
+    uint32_t start;
+    uint32_t end;
+} kernel_reserved_range_t;
+
 static uint32_t physical_map_enabled = 0;
+static kernel_reserved_range_t kernel_reserved_ranges[MAX_KERNEL_RESERVED_RANGES];
+static uint32_t kernel_reserved_range_count = 0;
 
 extern struct multiboot_info *MBinfo;
+
+static void reserve_kernel_virtual_range(uint32_t start, uint64_t end)
+{
+    if (end <= start)
+        return;
+
+    start &= ~(PAGE_SIZE - 1);
+    end = (end + PAGE_SIZE - 1) & ~((uint64_t)PAGE_SIZE - 1);
+    if (end > 0x100000000ULL ||
+        kernel_reserved_range_count >= MAX_KERNEL_RESERVED_RANGES) {
+        KeBugCheck(0, "KERNEL_RESERVED_RANGE_INVALID", 0);
+    }
+
+    kernel_reserved_ranges[kernel_reserved_range_count].start = start;
+    kernel_reserved_ranges[kernel_reserved_range_count].end = (uint32_t)end;
+    kernel_reserved_range_count++;
+}
+
+static uint32_t skip_kernel_reserved_ranges(uint32_t start, uint32_t size)
+{
+    uint64_t candidate = start;
+    bool moved;
+
+    do {
+        moved = false;
+        uint64_t candidate_end = candidate + size;
+        for (uint32_t i = 0; i < kernel_reserved_range_count; i++) {
+            kernel_reserved_range_t *range = &kernel_reserved_ranges[i];
+            if (candidate < range->end && range->start < candidate_end) {
+                candidate = range->end;
+                moved = true;
+                break;
+            }
+        }
+    } while (moved);
+
+    return (uint32_t)candidate;
+}
+
+static uint32_t reserved_range_end_at(uint32_t address)
+{
+    for (uint32_t i = 0; i < kernel_reserved_range_count; i++) {
+        kernel_reserved_range_t *range = &kernel_reserved_ranges[i];
+        if (address >= range->start && address < range->end)
+            return range->end;
+    }
+
+    return 0;
+}
 
 static void *physical_access(uint32_t phys_addr)
 {
@@ -43,8 +102,15 @@ static void *physical_access(uint32_t phys_addr)
     return (void *)(uintptr_t)phys_addr;
 }
 
+static uint32_t physical_address(const void *virtual_addr)
+{
+    uintptr_t address = (uintptr_t)virtual_addr;
+    if (physical_map_enabled)
+        address -= PHYS_MAP_BASE;
+    return (uint32_t)address;
+}
+
 extern void vmm_switch_and_jump(uint32_t* new_cr3, uint32_t higher_half_target, uint32_t new_esp);
-extern void user_task_return(void);
 
 
 
@@ -115,6 +181,15 @@ void create_page_table_entry(uint32_t *pd_addr, uint32_t pde_index, uint32_t pte
 
 
 void vm_map_page(vm_env_t *vm_env, uint32_t virt_addr, uint32_t phys_addr, uint32_t flags) {
+    if (!vm_env || !vm_env->pd_addr)
+        KeBugCheck(0, "VM_MAP_WITHOUT_PAGE_DIRECTORY", 0);
+    if (vm_env->priv == USER) {
+        if (virt_addr >= supervisor_vm_start || !(flags & PAGE_USER))
+            KeBugCheck(0, "INVALID_USER_PAGE_MAPPING", 0);
+    } else if (flags & PAGE_USER) {
+        KeBugCheck(0, "USER_PAGE_IN_SUPERVISOR_VM", 0);
+    }
+
     uint32_t *pd_addr = vm_env->pd_addr;
 
    // serial_print("vm_map_page: virt=%x phys=%x flags=%x\n", virt_addr, phys_addr, flags);
@@ -180,68 +255,151 @@ vm_env_t *getSupervisorVmEnv(){
     return master_vm_env;
 }
 
-// allocates a page directory based on the master PD with user priv
-vm_env_t *allocUserVmEnv(){
-    
-    vm_env_t *new_vm_env = kzalloc(sizeof(vm_env_t));
-    uint32_t *new_pd = alloc_page_dir();
-    if (!new_vm_env || !new_pd) {
-        return NULL;
+void vm_env_destroy(vm_env_t *vm_env)
+{
+    if (!vm_env || vm_env == master_vm_env || !vm_env->pd_addr)
+        return;
+
+    for (uint32_t i = 0; i < user_vm_env_count; i++) {
+        if (user_vm_envs[i] != vm_env)
+            continue;
+        user_vm_envs[i] = user_vm_envs[--user_vm_env_count];
+        break;
     }
-    serial_print("new pd at 0x%x\n", new_pd);
-    serial_print("master pd at 0x%x\n", master_vm_env->pd_addr);
 
-    // clone supervisor pages to new pd
-    for (uint32_t i = (supervisor_vm_start >> 22); i < 1024; i ++){
-        new_pd[i] = master_vm_env->pd_addr[i];
+    if (vm_env->priv == USER) {
+        uint32_t user_pde_limit = supervisor_vm_start >> 22;
+        for (uint32_t i = 0; i < user_pde_limit; i++) {
+            uint32_t pde = vm_env->pd_addr[i];
+            if (!(pde & PAGE_PRESENT))
+                continue;
 
-        if (new_pd[i] & PAGE_PRESENT) {
-            new_pd[i] |= PAGE_USER;
-            uint32_t *page_table = (uint32_t *)physical_access(new_pd[i] & PAGE_FRAME_MASK);
+            uint32_t *pt = physical_access(pde & PAGE_FRAME_MASK);
             for (uint32_t j = 0; j < 1024; j++) {
-                page_table[j] |= PAGE_USER;
+                if (pt[j] & PAGE_PRESENT)
+                    phys_free_page(pt[j] & PAGE_FRAME_MASK);
             }
+            phys_free_page(pde & PAGE_FRAME_MASK);
         }
     }
 
-    new_vm_env->priv = USER;
-    new_vm_env->pd_addr = new_pd;
+    phys_free_page(physical_address(vm_env->pd_addr));
+    kfree(vm_env);
+}
 
-    for (uint32_t page = 0; page < 8; page++) {
+vm_env_t *vm_env_clone(vm_env_t *parent)
+{
+    if (!parent || !parent->pd_addr || parent->priv != USER ||
+        user_vm_env_count >= MAX_VM_ENVS)
+        return NULL;
+
+    vm_env_t *child = kzalloc(sizeof(vm_env_t));
+    if (!child)
+        return NULL;
+
+    child->pd_addr = alloc_page_dir();
+    if (!child->pd_addr) {
+        kfree(child);
+        return NULL;
+    }
+    child->priv = parent->priv;
+    child->vheap = parent->vheap;
+
+    uint32_t user_pde_limit = supervisor_vm_start >> 22;
+    for (uint32_t i = user_pde_limit; i < 1024; i++)
+        child->pd_addr[i] = parent->pd_addr[i];
+
+    for (uint32_t i = 0; i < user_pde_limit; i++) {
+        uint32_t parent_pde = parent->pd_addr[i];
+        if (!(parent_pde & PAGE_PRESENT))
+            continue;
+
+        uint32_t *child_pt_phys = phys_alloc_page();
+        if (!child_pt_phys)
+            goto error;
+
+        uint32_t *parent_pt = physical_access(parent_pde & PAGE_FRAME_MASK);
+        uint32_t *child_pt = physical_access((uint32_t)(uintptr_t)child_pt_phys);
+        memset(child_pt, 0, PAGE_SIZE);
+        child->pd_addr[i] =
+            (uint32_t)(uintptr_t)child_pt_phys |
+            (parent_pde & ~PAGE_FRAME_MASK);
+
+        for (uint32_t j = 0; j < 1024; j++) {
+            uint32_t pte = parent_pt[j];
+            if (!(pte & PAGE_PRESENT))
+                continue;
+
+            uint32_t *child_page = phys_alloc_page();
+            if (!child_page)
+                goto error;
+
+            memcpy(physical_access((uint32_t)(uintptr_t)child_page),
+                   physical_access(pte & PAGE_FRAME_MASK), PAGE_SIZE);
+            child_pt[j] = (uint32_t)(uintptr_t)child_page |
+                          (pte & ~PAGE_FRAME_MASK);
+        }
+    }
+
+    user_vm_envs[user_vm_env_count++] = child;
+    return child;
+
+error:
+    vm_env_destroy(child);
+    return NULL;
+}
+
+// allocates a page directory based on the master PD with user priv
+vm_env_t *allocUserVmEnv(){
+    if (user_vm_env_count >= MAX_VM_ENVS)
+        return NULL;
+
+    vm_env_t *new_vm_env = kzalloc(sizeof(vm_env_t));
+    if (!new_vm_env)
+        return NULL;
+
+    uint32_t *new_pd = alloc_page_dir();
+    if (!new_pd) {
+        kfree(new_vm_env);
+        return NULL;
+    }
+
+    new_vm_env->pd_addr = new_pd;
+    new_vm_env->priv = USER;
+
+    // Share supervisor mappings without granting user-mode access to them.
+    for (uint32_t i = (supervisor_vm_start >> 22); i < 1024; i ++){
+        new_pd[i] = master_vm_env->pd_addr[i];
+    }
+
+    for (uint32_t page = 0; page < USER_STACK_SIZE / PAGE_SIZE; page++) {
         uint32_t stack_page = USER_STACK_BASE - (page * PAGE_SIZE);
         uint32_t *physical_page = phys_alloc_page();
         if (!physical_page) {
+            vm_env_destroy(new_vm_env);
             return NULL;
         }
         vm_map_page(new_vm_env, stack_page, (uint32_t)(uintptr_t)physical_page,
             PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER);
         memset(physical_access((uint32_t)(uintptr_t)physical_page), 0, PAGE_SIZE);
 
-        if (page == 0) {
-            uint32_t *stack_return = (uint32_t *)((uintptr_t)physical_access(
-                (uint32_t)(uintptr_t)physical_page) + PAGE_SIZE - sizeof(uint32_t));
-            *stack_return = (uint32_t)(uintptr_t)user_task_return;
-        }
     }
 
-    if (user_vm_env_count >= MAX_VM_ENVS) {
-        serial_print("user VM environment limit reached\n");
-        return NULL;
-    }
     user_vm_envs[user_vm_env_count++] = new_vm_env;
-
-    serial_print("[new vm] allocated vm env at : 0x%x\n", new_vm_env);
-    serial_print("[enw vm] page directory at : 0x%x\n", &new_vm_env->pd_addr);
 
     return new_vm_env;
 
 }
 
-// attempts to allocate a new page for the missing pte. -1: fail, 0: new page allocated, 1: page was already there
+// Demand-map only faults inside a user's committed heap.
 int assignMissingPage(uint32_t fault_address, vm_env_t *vm_env)
 {
-    if (vm_env == 0)
-        vm_env = master_vm_env;
+    if (!vm_env || vm_env->priv != USER ||
+        fault_address >= supervisor_vm_start ||
+        vm_env->vheap.current > vm_env->vheap.max ||
+        fault_address < vm_env->vheap.start ||
+        fault_address >= vm_env->vheap.current)
+        return -1;
 
     uint32_t *phys_page = phys_alloc_page();
 
@@ -305,17 +463,6 @@ static uint32_t map_boot_data(vm_env_t *vm_env, uint32_t phys, uint32_t size, ui
     return mapped_virt;
 }
 
-static uint32_t boot_string_length(uint32_t phys)
-{
-    const char *string = (const char *)(uintptr_t)phys;
-    uint32_t length = 0;
-
-    while (length < PAGE_SIZE - 1 && string[length] != '\0') {
-        length++;
-    }
-    return length + 1;
-}
-
 static void map_multiboot_data(vm_env_t *vm_env, struct multiboot_info *mbinfo)
 {
 
@@ -323,70 +470,70 @@ static void map_multiboot_data(vm_env_t *vm_env, struct multiboot_info *mbinfo)
         KeBugCheck(0, "BOOT MODULE VIRTUAL ADDRESS NOT PAGE ALIGNED\n",0);
     }
 
-    uint32_t next_data_virt = BOOT_DATA_VIRT;
-    uint32_t modules_virt = 0;
-
-    struct multiboot_info *mapped_info = (struct multiboot_info *)(uintptr_t)
-    map_boot_data(vm_env, (uint32_t)(uintptr_t)mbinfo, sizeof(*mbinfo), next_data_virt);
-    next_data_virt += PAGE_SIZE;
-
-    if (mbinfo->flags & (1 << 6)) {
-        uint32_t mmap_virt = map_boot_data(vm_env, mbinfo->mmap_addr, mbinfo->mmap_length, next_data_virt);
-        mapped_info->mmap_addr = mmap_virt;
-        next_data_virt += ALIGN_PAGE(mbinfo->mmap_length);
+    if (mbinfo->total_size < sizeof(*mbinfo) + sizeof(struct multiboot_tag) ||
+        mbinfo->total_size > BOOT_MODULES_VIRT - BOOT_DATA_VIRT) {
+        KeBugCheck(0, "MULTIBOOT2_INFO_SIZE_INVALID", 0);
     }
 
-    if (mbinfo->flags & (1 << 3)) {
-        uint32_t modules_size = mbinfo->mods_count * sizeof(multiboot_module_t);
-        modules_virt = map_boot_data(vm_env, mbinfo->mods_addr, modules_size, next_data_virt);
-        mapped_info->mods_addr = modules_virt;
-        next_data_virt += ALIGN_PAGE(modules_size);
+    struct multiboot_info *mapped_info = (struct multiboot_info *)(uintptr_t)map_boot_data(vm_env, (uint32_t)(uintptr_t)mbinfo, mbinfo->total_size, BOOT_DATA_VIRT);
+    reserve_kernel_virtual_range((uint32_t)(uintptr_t)mapped_info,(uint64_t)(uintptr_t)mapped_info + mapped_info->total_size);
+   
+    uint32_t next_module_virt = BOOT_MODULES_VIRT;
+    uintptr_t info_end = (uintptr_t)mapped_info + mapped_info->total_size;
 
-        multiboot_module_t *source_modules = (multiboot_module_t *)(uintptr_t)mbinfo->mods_addr;
-        multiboot_module_t *mapped_modules = (multiboot_module_t *)(uintptr_t)modules_virt;
+    for (struct multiboot_tag *tag = (struct multiboot_tag *)
+             ((uintptr_t)mapped_info + sizeof(*mapped_info));
+         (uintptr_t)tag < info_end && tag->size >= sizeof(*tag) &&
+             tag->size <= info_end - (uintptr_t)tag;
+         tag = multiboot_next_tag(tag)) {
+        if (tag->type == MULTIBOOT_TAG_END)
+            break;
 
-        uint32_t next_module_virt = BOOT_MODULES_VIRT;
-        for (uint32_t i = 0; i < mbinfo->mods_count; i++) {
-            uint32_t phys = source_modules[i].mod_start;
-            uint32_t size = source_modules[i].mod_end - source_modules[i].mod_start;
-            uint32_t string_phys = source_modules[i].string;
+        if (tag->type == MULTIBOOT_TAG_MODULE) {
+            if (tag->size < sizeof(struct multiboot_tag_module))
+                KeBugCheck(0, "MULTIBOOT2_MODULE_TAG_INVALID", 0);
 
+            struct multiboot_tag_module *module = (struct multiboot_tag_module *)tag;
+            uint32_t phys = module->mod_start;
+            if (module->mod_end < phys)
+                KeBugCheck(0, "MULTIBOOT2_MODULE_RANGE_INVALID", 0);
+
+            uint32_t size = module->mod_end - phys;
             uint32_t offset = phys & (PAGE_SIZE - 1);
+            uint64_t next_virt = (uint64_t)next_module_virt +
+                ALIGN_PAGE(size + offset);
+            if (next_virt > BOOT_FRAMEBUFFER_VIRT)
+                KeBugCheck(0, "MULTIBOOT2_MODULES_TOO_LARGE", 0);
 
-            serial_print("module:\n");
-            mapped_modules[i].mod_start = map_boot_data(vm_env, phys, size, next_module_virt);
-            mapped_modules[i].mod_end = mapped_modules[i].mod_start + size;
+            module->mod_start = map_boot_data(vm_env, phys, size, next_module_virt);
+            module->mod_end = module->mod_start + size;
+            next_module_virt = (uint32_t)next_virt;
+        } else if (tag->type == MULTIBOOT_TAG_FRAMEBUFFER) {
+            if (tag->size < sizeof(struct multiboot_tag_framebuffer))
+                KeBugCheck(0, "MULTIBOOT2_FRAMEBUFFER_TAG_INVALID", 0);
 
-            if (string_phys != 0) {
-                uint32_t string_size = boot_string_length(string_phys);
-                mapped_modules[i].string = map_boot_data(vm_env, string_phys, string_size, next_data_virt);
-                next_data_virt += ALIGN_PAGE(string_size);
+            struct multiboot_tag_framebuffer *framebuffer =
+                (struct multiboot_tag_framebuffer *)tag;
+            uint64_t size = (uint64_t)framebuffer->pitch * framebuffer->height;
+            if (framebuffer->addr > UINT32_MAX || size == 0 ||
+                size > UINT32_MAX ||
+                framebuffer->addr + size > 0x100000000ULL ||
+                (uint64_t)BOOT_FRAMEBUFFER_VIRT + size > 0x100000000ULL) {
+                KeBugCheck(0, "MULTIBOOT2_FRAMEBUFFER_RANGE_INVALID", 0);
             }
 
-            next_module_virt += ALIGN_PAGE(size + offset);
-            
-
+            framebuffer->addr = map_boot_data(vm_env, (uint32_t)framebuffer->addr,
+                (uint32_t)size, BOOT_FRAMEBUFFER_VIRT);
+            reserve_kernel_virtual_range((uint32_t)framebuffer->addr,
+                framebuffer->addr + size);
         }
-        
-
     }
 
-    if (mapped_info->cmdline != 0) {
-        mapped_info->cmdline = map_boot_data(vm_env, mbinfo->cmdline, boot_string_length(mbinfo->cmdline), next_data_virt);
-        next_data_virt += PAGE_SIZE;
-    }
-
-    if (mapped_info->framebuffer_addr != 0) {
-        uint32_t framebuffer_size = mapped_info->framebuffer_pitch * mapped_info->framebuffer_height;
-        mapped_info->framebuffer_addr = map_boot_data(vm_env, (uint32_t)mapped_info->framebuffer_addr, framebuffer_size, BOOT_FRAMEBUFFER_VIRT);
-    }
+    if (next_module_virt > BOOT_MODULES_VIRT)
+        reserve_kernel_virtual_range(BOOT_MODULES_VIRT, next_module_virt);
 
     MBinfo = mapped_info;
 }
-
-
-
-
 
 
 uint32_t nearest_power_of_two(uint32_t v){
@@ -400,29 +547,25 @@ uint32_t nearest_power_of_two(uint32_t v){
     return v;
 }
 
-// setup a vm_env's vheap based on USER / SUPERVISOR priveleges
-void init_vm_heap(vm_env_t *vm_env, uint32_t supervisor_heap_start, uint64_t supervisor_vheap_size){
+// setup the supervisor (kernel) vm heap
+void init_supervisor_vm_heap(vm_env_t *vm_env, uint32_t supervisor_vheap_start, uint64_t supervisor_vheap_size){
     
-    uint32_t supervisor_heap_max = (supervisor_heap_start + supervisor_vheap_size);
+    uint32_t supervisor_vheap_max = (supervisor_vheap_start + supervisor_vheap_size);
 
-    KERNEL_VM_START = supervisor_heap_start;
+    KERNEL_VM_START = supervisor_vheap_start;
     KERNEL_VM_END = supervisor_vheap_size;
-
-    serial_print("vm env pointer: 0x%x\n", vm_env);
-    serial_print("supervisor heap start: 0x%x\n", supervisor_heap_start);
-    serial_print("supervisor heap size: %d\n", supervisor_vheap_size);
 
     switch(vm_env->priv){
         case SUPERVISOR:
 
-            vm_env->vheap.start = supervisor_heap_start;
-            vm_env->vheap.max = supervisor_heap_max;
+            vm_env->vheap.start = supervisor_vheap_start;
+            vm_env->vheap.max = supervisor_vheap_max;
             
             break;
         case USER:
             // TODO: rework
             vm_env->vheap.start = (0x0 + PAGE_SIZE); // first page is for overflow detection
-            vm_env->vheap.max = (supervisor_heap_start - PAGE_SIZE); // page sized buffer 
+            vm_env->vheap.max = (supervisor_vheap_start - PAGE_SIZE); // page sized buffer 
 
             break;
         default:
@@ -432,7 +575,7 @@ void init_vm_heap(vm_env_t *vm_env, uint32_t supervisor_heap_start, uint64_t sup
     vm_env->vheap.end = vm_env->vheap.start;
 
 
-    serial_print("vm heap setup (priv: %d, start: 0x%x, max: 0x%x, size: %d MiB)\n",vm_env->priv, vm_env->vheap.start, vm_env->vheap.max, (vm_env->vheap.max - vm_env->vheap.start ) / (1024*1024));
+    serial_print("[VMM] supervisor heap setup (priv: %d, start: 0x%x, max: 0x%x, size: %d MiB)\n",vm_env->priv, vm_env->vheap.start, vm_env->vheap.max, (vm_env->vheap.max - vm_env->vheap.start ) / (1024*1024));
     
     return;
 }
@@ -458,6 +601,13 @@ int vm_heap_expand(vm_env_t *vm_env, uint32_t size){
     // TODO: check for overflow from size
     uint32_t new_end = vheap->end;
     while (new_end < vheap->current + size) {
+        if (vm_env->priv == SUPERVISOR) {
+            uint32_t reserved_end = reserved_range_end_at(new_end);
+            if (reserved_end) {
+                new_end = reserved_end;
+                continue;
+            }
+        }
         
         if (new_end + PAGE_SIZE > vheap->max)
             return 0;
@@ -507,7 +657,9 @@ void* vm_alloc(vm_env_t *vm_env, uint32_t size){
 
     if (size_needed > PAGE_SIZE){
         vheap->current = ALIGN_PAGE(vheap->current);
-        uint32_t size_needed = ALIGN_PAGE(size_needed);
+        size_needed = ALIGN_PAGE(size_needed);
+        if (priv == SUPERVISOR)
+            vheap->current = skip_kernel_reserved_ranges(vheap->current, size_needed);
 
         if (vheap->current + size_needed > vheap->end) {
             if (!vm_heap_expand(vm_env, size_needed)) {
@@ -529,6 +681,9 @@ void* vm_alloc(vm_env_t *vm_env, uint32_t size){
         // addres of memory begins after header
         return (uint8_t*)block + sizeof(memory_block_t);
     }
+
+    if (priv == SUPERVISOR)
+        vheap->current = skip_kernel_reserved_ranges(vheap->current, size_needed);
 
     serial_print("current: %d, end: %d c+n: %d\n", vheap->current, vheap->end, (vheap->current + size_needed));
     if (vheap->current + size_needed > vheap->end) {
@@ -560,13 +715,14 @@ void* kmalloc(uint32_t size) {
 
     uint32_t user_size = ALIGN4(size);
     uint32_t needed = sizeof(memory_block_t) + user_size;
-    
 
     if (needed > PAGE_SIZE) {
         // Make large allocs page-aligned like the old allocator behavior implied
         kheap_vm_env.vheap.current = ALIGN_PAGE(kheap_vm_env.vheap.current);
 
         uint32_t total_size = ALIGN_PAGE(needed);
+        kheap_vm_env.vheap.current =
+            skip_kernel_reserved_ranges(kheap_vm_env.vheap.current, total_size);
 
         
 
@@ -587,6 +743,9 @@ void* kmalloc(uint32_t size) {
         void* user_ptr = (uint8_t*)block + sizeof(memory_block_t);
         return user_ptr;
     }
+
+    kheap_vm_env.vheap.current =
+        skip_kernel_reserved_ranges(kheap_vm_env.vheap.current, needed);
 
     if (kheap_vm_env.vheap.current + needed > kheap_vm_env.vheap.end) {
         if (!vm_heap_expand(&kheap_vm_env, needed)) {
@@ -641,17 +800,11 @@ void* malloc(uint32_t size){
 
     vm_env_t user_vm_env = *current_process->vm_env;
 
-
-
-    
-
     if (needed > PAGE_SIZE) {
         // Make large allocs page-aligned like the old allocator behavior implied
         user_vm_env.vheap.current = ALIGN_PAGE(user_vm_env.vheap.current);
 
         uint32_t total_size = ALIGN_PAGE(needed);
-
-        
 
         if (user_vm_env.vheap.current + total_size > user_vm_env.vheap.end) {
             if (!vm_heap_expand(&user_vm_env, total_size)) {
@@ -700,9 +853,13 @@ void free(uint32_t* ptr){
 // setup master vm_env, and map kernel to higher memory
 void vmm_init(struct multiboot_info* mbinfo){
 
+    ASSERT(mbinfo);
+    ASSERT(bootstrap_page_directory);
+    
 
+    serial_print("[VMM] initializing VMM\n");
     // allocate 
-    serial_print("allocating 1 PAGE for bootstrap heap\n");
+    serial_print("[VMM] allocating 1 PAGE for bootstrap heap\n");
     uint32_t *bootstrap_heap_page = phys_alloc_page();
     uint32_t bootstrap_heap_start = (uint32_t)(uintptr_t)bootstrap_heap_page;
     uint32_t bootstrap_heap_len = PAGE_SIZE;
@@ -712,8 +869,7 @@ void vmm_init(struct multiboot_info* mbinfo){
     kheap_vm_env.pd_addr = bootstrap_page_directory;
     kheap_vm_env.priv = SUPERVISOR;
 
-    serial_print("bootstrap heap pd addr: 0x%x\n", kheap_vm_env.pd_addr);
-    serial_print("hootstrap heap priv: %d (0 = supervisor)\n", kheap_vm_env.priv);
+    serial_print("[VMM] bootstrap heap pd_addr: 0x%x\n", kheap_vm_env.pd_addr);
 
     // vheap region set to first free memory area (bootstrap_memory_region)
     kheap_vm_env.vheap.start = bootstrap_heap_start;
@@ -721,24 +877,22 @@ void vmm_init(struct multiboot_info* mbinfo){
     kheap_vm_env.vheap.current = kheap_vm_env.vheap.start;
     kheap_vm_env.vheap.end = kheap_vm_env.vheap.start;
 
-    serial_print("bootstrap heap initialized (start: 0x%x max: 0x%x size: %d KiB)\n", kheap_vm_env.vheap.start, kheap_vm_env.vheap.max, (kheap_vm_env.vheap.max - kheap_vm_env.vheap.start) / (1024));
+    serial_print("[VMM] bootstrap heap initialized (start: 0x%x max: 0x%x size: %d KiB)\n", kheap_vm_env.vheap.start, kheap_vm_env.vheap.max, (kheap_vm_env.vheap.max - kheap_vm_env.vheap.start) / (1024));
 
     // set up master vm envoirnment
+    serial_print("[VMM] allocating MASTER_VM_ENV\n");
     master_vm_env = &master_vm_env_storage;
     memset(master_vm_env, 0, sizeof(*master_vm_env));
-    serial_print("master vm env allocated\n");
     
     master_vm_env->pd_addr = alloc_page_dir_bootstrap();
     master_vm_env->priv = SUPERVISOR;
 
-    serial_print("master pd addr: 0x%x\n", master_vm_env->pd_addr);
-    serial_print("master priv: %d (0 = supervisor)\n", master_vm_env->priv);
-   
+    serial_print("[VMM] MASTER_VM_ENV pd_addr: 0x%x\n", master_vm_env->pd_addr);
 
     uint32_t supervisor_vm_size = (0xFFFFFFFF - supervisor_vm_start);    
 
-    serial_print("supervisor vm start: 0x%x\n", supervisor_vm_start);
-    serial_print("supervisor vm size: %d MiB\n", supervisor_vm_size / (1024*1024));
+    serial_print("[VMM] supervisor VM start: 0x%x\n", supervisor_vm_start);
+    serial_print("[VMM] supervisor VM size: %d MiB\n", supervisor_vm_size / (1024*1024));
 
     map_multiboot_data(master_vm_env, mbinfo);
     
@@ -749,10 +903,10 @@ void vmm_init(struct multiboot_info* mbinfo){
     kernel_phys_end = max(kernel_phys_end, GetStackEnd());
     kernel_phys_end = max(kernel_phys_end, GetBootstrapPDEnd());
     kernel_phys_end = max(kernel_phys_end, bootstrap_heap_end);
-    serial_print("kernel physical end: 0x%x\n", kernel_phys_end);
+    serial_print("[VMM] kernel physical end: 0x%x\n", kernel_phys_end);
 
     uint32_t total_pages = (kernel_phys_end + PAGE_SIZE - 1) / PAGE_SIZE;
-    serial_print("kernel pages to remap: %d\n", total_pages);
+    serial_print("[VMM] kernel pages to remap: %d\n", total_pages);
     // get kernel size from pmminit
     // calculate the pages that need to be remapped to master vm
     // increment virtual address with supervisor_vm_start
@@ -762,16 +916,18 @@ void vmm_init(struct multiboot_info* mbinfo){
         vm_map_page(master_vm_env, (supervisor_vm_start + page_addr), page_addr, PAGE_PRESENT | PAGE_WRITABLE);
     }
 
-    serial_print("mapped %d pages to supervisor vm region. (%d KiB)\n", total_pages, (total_pages*PAGE_SIZE) / (1024));
+    serial_print("[VMM] mapped %d pages to supervisor vm region. (%d KiB)\n", total_pages, (total_pages*PAGE_SIZE) / (1024));
 
     uint32_t usedByKernel = (total_pages * PAGE_SIZE) + PAGE_SIZE;
     uint32_t supervisor_vheap_start = supervisor_vm_start + usedByKernel;
     uint32_t supervisor_vheap_len = supervisor_vm_size - usedByKernel;
     
-    init_vm_heap(master_vm_env, supervisor_vheap_start, supervisor_vheap_len);
+    init_supervisor_vm_heap(master_vm_env, supervisor_vheap_start, supervisor_vheap_len);
 
     uint32_t master_pd_phys = (uint32_t)(uintptr_t)master_vm_env->pd_addr;
-    vm_map_region(master_vm_env, PHYS_MAP_BASE, 0, EXPECTED_PAGE_TABLES * 1024 * PAGE_SIZE, PAGE_PRESENT | PAGE_WRITABLE);
+    uint32_t phys_map_size = EXPECTED_PAGE_TABLES * 1024 * PAGE_SIZE;
+    reserve_kernel_virtual_range(PHYS_MAP_BASE, (uint64_t)PHYS_MAP_BASE + phys_map_size);
+    vm_map_region(master_vm_env, PHYS_MAP_BASE, 0, phys_map_size, PAGE_PRESENT | PAGE_WRITABLE);
     master_vm_env->pd_addr = (uint32_t *)(uintptr_t)(PHYS_MAP_BASE + master_pd_phys);
 
     physical_map_enabled = 1;
@@ -781,11 +937,16 @@ void vmm_init(struct multiboot_info* mbinfo){
     uint32_t continue_addr = (uint32_t)&kernel_main;
     uint32_t new_esp = (uint32_t)stack_top + supervisor_vm_start;
     
-    serial_print("new EIP: 0x%x\n", continue_addr);
-    serial_print("new ESP: 0x%x\n", new_esp);
+    serial_print("[VMM] new EIP: 0x%x\n", continue_addr);
+    serial_print("[VMM] new ESP: 0x%x\n", new_esp);
 
+    uint32_t cr0;
+    __asm__ volatile ("mov %%cr0, %0" : "=r"(cr0));
+    cr0 |= 1U << 16;
+    __asm__ volatile ("mov %0, %%cr0" : : "r"(cr0) : "memory");
 
     // switch to master PD (jmphh.asm)
+    serial_print("[VMM] jumping to higher half to continue at: %x (%s)\n",continue_addr,lookup_symbol(continue_addr));
     vmm_switch_and_jump((uint32_t *)(uintptr_t)master_pd_phys, continue_addr, new_esp);
        
 }
@@ -807,6 +968,66 @@ uint32_t vmm_get_phys(vm_env_t *vm_env, uint32_t virt_addr)
         return 0;
 
     return pt[pte_index] & PAGE_FRAME_MASK;
+}
+
+static int vm_copy_bytes(vm_env_t *vm_env, uint32_t virt_addr,void *buffer, size_t size, bool to_vm)
+{
+    if (!vm_env || vm_env->priv != USER || !vm_env->pd_addr ||
+        (!buffer && size))
+        return -1;
+    if (size == 0)
+        return 0;
+
+    uint64_t end = (uint64_t)virt_addr + size;
+    if (end > supervisor_vm_start || end > 0x100000000ULL)
+        return -1;
+
+    uint8_t *bytes = buffer;
+    while (size) {
+        uint32_t pde_index = (virt_addr >> 22) & 0x3FF;
+        uint32_t pte_index = (virt_addr >> 12) & 0x3FF;
+        uint32_t pde = vm_env->pd_addr[pde_index];
+        if ((pde & (PAGE_PRESENT | PAGE_USER)) !=
+            (PAGE_PRESENT | PAGE_USER))
+            return -1;
+
+        uint32_t *pt = physical_access(pde & PAGE_FRAME_MASK);
+        uint32_t pte = pt[pte_index];
+        if ((pte & (PAGE_PRESENT | PAGE_USER)) !=
+            (PAGE_PRESENT | PAGE_USER))
+            return -1;
+        if (to_vm &&
+            (!(pde & PAGE_WRITABLE) || !(pte & PAGE_WRITABLE)))
+            return -1;
+
+        size_t page_offset = virt_addr & (PAGE_SIZE - 1);
+        size_t chunk = PAGE_SIZE - page_offset;
+        if (chunk > size)
+            chunk = size;
+
+        void *physical = physical_access((pte & PAGE_FRAME_MASK) +
+                                         (uint32_t)page_offset);
+        if (to_vm)
+            memcpy(physical, bytes, chunk);
+        else
+            memcpy(bytes, physical, chunk);
+
+        virt_addr += (uint32_t)chunk;
+        bytes += chunk;
+        size -= chunk;
+    }
+
+    return 0;
+}
+
+int vmm_copy_from_user(vm_env_t *vm_env, void *dst, uint32_t src, size_t size)
+{
+    return vm_copy_bytes(vm_env, src, dst, size, false);
+}
+
+int vmm_copy_to_env(vm_env_t *vm_env, uint32_t dst, const void *src, size_t size)
+{
+    return vm_copy_bytes(vm_env, dst, (void *)src, size, true);
 }
 
 // maps a physical frame so the kernel can read/write it directly regardless of which vm_env is currently loaded in cr3

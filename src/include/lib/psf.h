@@ -24,5 +24,8 @@ typedef struct {
 int load_psf1_font(psf_font_t *font, const char *path);
 
 void draw_psf1_char(struct image img, psf_font_t *font, int x, int y, uint8_t c, struct color_rgba color);
+void draw_psf1_char_scaled(struct image img, psf_font_t *font, int x, int y,
+                           uint8_t c, uint32_t scale_x, uint32_t scale_y,
+                           struct color_rgba color);
 
 #endif

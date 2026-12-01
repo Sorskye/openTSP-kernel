@@ -25,7 +25,7 @@ make
 qemu-system-i386 -cdrom openTSP-0.1.4.iso -m 64M -serial stdio
 ```
 
-`make` builds the kernel, generates a symbol table in a two-pass link, copies `kernel.elf` and the existing project-root `tmpfs.img` into `iso/`, writes a GRUB configuration there, and invokes `grub-mkrescue`. The framebuffer request/configuration is fixed around 1920x1080x32; another machine or emulator may not provide that mode. Serial output is useful for boot logs and diagnostics.
+`make` builds the Multiboot 2 kernel, generates a symbol table in a two-pass link, copies `kernel.elf` and the existing project-root `tmpfs.img` into `iso/`, writes a GRUB configuration there, and invokes `grub-mkrescue`. GRUB's default entry tries 32-bit video modes from highest to lowest and keeps the selected mode for the kernel. Other entries select a specific resolution or try the listed modes at 24- or 16-bit depth; available modes depend on the machine or emulator. Serial output is useful for boot logs and diagnostics.
 
 Important build caveat: the root Makefile does **not** build user programs or create/update `tmpfs.img`. The image must already exist. The bundled user-program Makefile is separate; for example:
 
@@ -44,8 +44,8 @@ That sub-build may configure/build the bundled Newlib source on the host. It pro
 - **Ctrl+Alt+R** requests an immediate PC reset by writing `0xFE` to the keyboard controller command port. The source comment says Ctrl+Alt+Delete, but the implemented key check is **R**, not Delete. This is a hardware reset request, not a clean shutdown; buffered data is lost.
 - On the fatal-error screen, press **R** by itself to request the same reset.
 - On the fatal-error screen, press **Tab** to turn off the PC speaker.
-- **F1** attempts printf as ring 0 and panics ( for debug of page protection )
-- **Right Alt+1** raises the PIT's recorded frequency by 5 Hz. **Right Alt+2** lowers it by 5 Hz. This is a debug control, not a calibrated clock setting; the initial rate is 105 Hz. minimum is 16Hz. **Right Alt+0** sets the hardware timer to the minimun (16Hz). **Right Alt+r** resets it to the default (105hz).
+- **F1** attempts to print `hello!`; the kernel printf path only writes for a task with a TTY, and the keyboard worker is not assigned one, so this may produce no visible output.
+- **Right Alt+1** raises the PIT's recorded frequency by 5 Hz. **Right Alt+2** lowers it by 5 Hz. This is a debug control, not a calibrated clock setting; the initial rate is 2 Hz, so lowering it immediately underflows an unsigned value.
 - The PS/2 keyboard path recognizes a small Set-1-style key map. Character input is line-buffered by the TTY, echoed, and sent to the active terminal. There is no terminal-switching shortcut wired up.
 
 ### The Shell
@@ -84,12 +84,12 @@ The main source of truth is `src/` plus the root `Makefile` and `linker.ld`.
 
 1. GRUB loads the Multiboot kernel and, for the normal ISO target, passes `tmpfs.img` as a module with the module name `tmpfs`.
 2. `src/arch/i686/boot/entry.asm` enters with interrupts disabled, installs a temporary stack, saves the Multiboot registers, checks for SSE, enables SSE state, clears the bootstrap page structures, and creates 16 page tables. These tables cover 64 MiB both at physical addresses and at the `0xC0000000` higher-half offset.
-3. Assembly enables paging, installs the GDT, TSS, and IDT, then calls `kernel_bootstrap()`. The kernel checks the Multiboot magic and initializes the PIT and physical-memory bitmap.
+3. Assembly enables paging, installs the GDT, TSS, and IDT, then calls `kernel_bootstrap()`. The kernel checks the Multiboot 2 magic and initializes the PIT and physical-memory bitmap.
 4. `vmm_init()` creates a supervisor page directory, maps the kernel at its higher-half address, maps selected boot data/modules/framebuffer, establishes a physical-access window, and jumps to `kernel_main()` with the higher-half stack.
 5. `kernel_main()` creates an empty RAMFS root, replaces it from the first GRUB module only if its name is exactly `tmpfs`, initializes the VFS and debug font, registers syscall handlers, creates the kernel process/idle task, enumerates PCI devices, initializes TTY and serial/PS/2 devices, then creates the compositor task and attempts to load `/bin/bash.elf`.
 6. The timer-driven scheduler starts. The user ELF is loaded into a per-process address space and starts through the ring-3 task trampoline. If the module, terminal setup, ELF, or file paths do not match the assumptions above, initialization can fail or panic.
 
-The top-level `grub.cfg` only contains a graphics-mode setting. The ISO recipe writes a different GRUB configuration directly into `iso/boot/grub/grub.cfg`; the `grubtheme` variable/assets are not wired into that recipe.
+The Makefile copies the top-level `grub.cfg` into the ISO staging directory. The `grubtheme` variable/assets are not wired into that recipe.
 
 ### CPU, Interrupts, And Tasks
 
@@ -137,7 +137,7 @@ The kernel ELF loader accepts little-endian ELF32 `ET_EXEC` files for `EM_386`, 
 
 The PS/2 keyboard IRQ queues scan codes; a kernel task decodes keys, tracks modifier state, handles global shortcuts, and dispatches character events to the active input sink. A TTY worker performs simple line editing (including backspace), echo, and line delivery. The active process's standard streams refer to `/dev/tty0`.
 
-The PS/2 mouse driver parses movement, buttons, and optional wheel packets, but the active TTY input sink has no mouse callback, so mouse events do not control the visible interface. The compositor requests a GRUB framebuffer, loads a PSF1 font and BMP wallpaper/theme assets from the RAMFS, and draws terminal characters using software pixel operations. Window structures and theme assets exist, but the running compositor does not implement a usable window manager, cursor, scrolling terminal, or application event routing. The screen's assumed pixel channel layout is hard-coded and may not match the framebuffer format reported by GRUB.
+The PS/2 mouse driver parses movement, buttons, and optional wheel packets, but the active TTY input sink has no mouse callback, so mouse events do not control the visible interface. The compositor requests a GRUB framebuffer, loads a PSF1 font and BMP wallpaper/theme assets from the RAMFS, and draws terminal characters using software pixel operations. Window structures and theme assets exist, but the running compositor does not implement a usable window manager, cursor, scrolling terminal, or application event routing. The framebuffer driver reads its RGB channel layout from the Multiboot 2 framebuffer tag.
 
 Other hardware code includes legacy PIC/PIT access, COM1 serial logging, VGA text-mode helpers, PC-speaker tones, and PCI configuration-space enumeration/BAR probing. PCI enumeration reports devices; it does not provide general storage, network, USB, or graphics drivers.
 
@@ -223,10 +223,5 @@ Many operations return generic `-1` rather than consistent `errno` values; some 
 - `tmp/compositor.c`: scratch compositor prototype outside the active `src/` build.
 
 ## Project Status
-
-## Screenshots
-<img width="800" height="597" alt="ss" src="https://github.com/user-attachments/assets/f431262a-6cf7-4e44-9cae-33269ead124d" />
-
-
 
 This is an educational work in progress. The implementation is useful for exploring boot code, x86 descriptors/interrupts, basic paging, a timer-preempted task model, a RAMFS/VFS boundary, syscall entry, a minimal ELF loader, PS/2 input, and framebuffer drawing. Those pieces are not yet integrated with the validation, isolation, resource lifetime, compatibility, or test coverage required of a real operating system. Treat every interface as experimental and verify the active source and image contents before relying on any behavior.

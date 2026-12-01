@@ -14,10 +14,16 @@ enum {
     SYS_GETPID = 4,
     
     SYS_LSEEK = 8,
+    SYS_GETDENTS = 141,
 
     SYS_BRK = 12,
 
     SYS_YIELD = 24,
+
+    SYS_FORK = 57,
+    SYS_EXECVE = 59,
+    SYS_WAIT4 = 61,
+    
 
     SYS_EXIT = 60,
     
@@ -38,9 +44,11 @@ extern syscall_handler_t syscall_lookup_table[MAX_SYSCALL];
 int syscall_write(int fd, const void *buffer, size_t size);
 int syscall_open(const char *filename, int flags);
 int syscall_read(int fd, void *buffer, size_t size);
+int syscall_getdents(int fd, void *buffer, size_t size);
 int syscall_close(int fd);
 void syscall_exit(int status) __attribute__((noreturn));
 void syscall_yield(void);
+int syscall_fork(void);
 
 
 // returns corrosponding syscall name

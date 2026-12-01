@@ -1,10 +1,10 @@
 #include "types.h"
 #include "task.h"
-#include "memory.h"
+#include "vmm.h"
 #include "ps2_key.h"
 #include "IDT.h"
 #include "io.h"
-#include "kerror.h"
+#include "debug.h"
 
 #include "serial.h"
 
@@ -14,9 +14,11 @@
 
 static uint8_t kbd_storage[128];
 static ringbuf_t kbd_buf;
+static bool key_down[128];
 
 
 // task context
+
 struct key_event scancode_to_keyevent(uint8_t sc)
 {
     static bool extended = false;
@@ -29,11 +31,12 @@ struct key_event scancode_to_keyevent(uint8_t sc)
 
     bool released = (sc & 0x80) != 0;
     uint8_t code = sc & 0x7F;
+
     ev.pressed = !released;
 
     if (!extended) {
         switch (code) {
-            // Letters
+            /* Letters */
             case 0x1E: ev.code = KEY_a; break;
             case 0x30: ev.code = KEY_b; break;
             case 0x2E: ev.code = KEY_c; break;
@@ -61,7 +64,7 @@ struct key_event scancode_to_keyevent(uint8_t sc)
             case 0x15: ev.code = KEY_y; break;
             case 0x2C: ev.code = KEY_z; break;
 
-            // Numbers
+            /* Numbers */
             case 0x0B: ev.code = KEY_0; break;
             case 0x02: ev.code = KEY_1; break;
             case 0x03: ev.code = KEY_2; break;
@@ -73,7 +76,7 @@ struct key_event scancode_to_keyevent(uint8_t sc)
             case 0x09: ev.code = KEY_8; break;
             case 0x0A: ev.code = KEY_9; break;
 
-            // Function keys
+            /* Function keys */
             case 0x3B: ev.code = KEY_f1; break;
             case 0x3C: ev.code = KEY_f2; break;
             case 0x3D: ev.code = KEY_f3; break;
@@ -87,7 +90,21 @@ struct key_event scancode_to_keyevent(uint8_t sc)
             case 0x57: ev.code = KEY_f11; break;
             case 0x58: ev.code = KEY_f12; break;
 
-            // Control keys
+            /* Symbols */
+            case 0x28: ev.code = KEY_apostrophe; break;
+            case 0x34: ev.code = KEY_dot; break;
+            case 0x35: ev.code = KEY_slash; break;
+            case 0x2B: ev.code = KEY_backslash; break;
+            case 0x0C: ev.code = KEY_dash; break;
+            case 0x33: ev.code = KEY_comma; break;
+            case 0x27: ev.code = KEY_semicolon; break;
+            case 0x0D: ev.code = KEY_equals; break;
+            case 0x1A: ev.code = KEY_lbracket; break;
+            case 0x1B: ev.code = KEY_rbracket; break;
+            case 0x29: ev.code = KEY_grave; break;
+            case 0x56: ev.code = KEY_intl_backslash; break;
+
+            /* Control keys */
             case 0x01: ev.code = KEY_escape; break;
             case 0x0F: ev.code = KEY_tab; break;
             case 0x3A: ev.code = KEY_capslock; break;
@@ -98,23 +115,66 @@ struct key_event scancode_to_keyevent(uint8_t sc)
             case 0x39: ev.code = KEY_space; break;
             case 0x1C: ev.code = KEY_enter; break;
             case 0x0E: ev.code = KEY_backspace; break;
-            
-            case 0x34: ev.code = KEY_dot; break;
-            case 0x35: ev.code = KEY_slash; break;
-            case 0x2B: ev.code = KEY_backslash; break;
 
-            default: ev.code = KEY_none; break;
+            /* Locks and system */
+            case 0x45: ev.code = KEY_numlock; break;
+            case 0x46: ev.code = KEY_scrolllock; break;
+
+            /* Function keys (extended range) */
+            case 0x64: ev.code = KEY_f13; break;
+            case 0x65: ev.code = KEY_f14; break;
+            case 0x66: ev.code = KEY_f15; break;
+            case 0x67: ev.code = KEY_f16; break;
+            case 0x68: ev.code = KEY_f17; break;
+            case 0x69: ev.code = KEY_f18; break;
+            case 0x6A: ev.code = KEY_f19; break;
+            case 0x6B: ev.code = KEY_f20; break;
+            case 0x6C: ev.code = KEY_f21; break;
+            case 0x6D: ev.code = KEY_f22; break;
+            case 0x6E: ev.code = KEY_f23; break;
+            case 0x76: ev.code = KEY_f24; break;
+
+            /* Keypad */
+            case 0x52: ev.code = KEY_kp_0; break;
+            case 0x4F: ev.code = KEY_kp_1; break;
+            case 0x50: ev.code = KEY_kp_2; break;
+            case 0x51: ev.code = KEY_kp_3; break;
+            case 0x4B: ev.code = KEY_kp_4; break;
+            case 0x4C: ev.code = KEY_kp_5; break;
+            case 0x4D: ev.code = KEY_kp_6; break;
+            case 0x47: ev.code = KEY_kp_7; break;
+            case 0x48: ev.code = KEY_kp_8; break;
+            case 0x49: ev.code = KEY_kp_9; break;
+            case 0x53: ev.code = KEY_kp_dot; break;
+            case 0x37: ev.code = KEY_kp_asterisk; break;
+            case 0x4A: ev.code = KEY_kp_minus; break;
+            case 0x4E: ev.code = KEY_kp_plus; break;
+
+            /* International */
+            case 0x73: ev.code = KEY_intl_ro; break;
+            case 0x7D: ev.code = KEY_yen; break;
+            case 0x79: ev.code = KEY_henkan; break;
+            case 0x7B: ev.code = KEY_muhenkan; break;
+            case 0x70: ev.code = KEY_kana; break;
+            case 0xF2: ev.code = KEY_hangul; break;
+            case 0xF1: ev.code = KEY_hanja; break;
+
+            default: break;
         }
     } else {
         switch (code) {
+            /* Modifiers */
             case 0x1D: ev.code = KEY_rctrl; break;
             case 0x38: ev.code = KEY_ralt; break;
+            case 0x5B: ev.code = KEY_cmd; break;
+            case 0x5C: ev.code = KEY_rcmd; break;
+            case 0x5D: ev.code = KEY_menu; break;
 
+            /* Navigation */
             case 0x48: ev.code = KEY_up; break;
             case 0x50: ev.code = KEY_down; break;
             case 0x4B: ev.code = KEY_left; break;
             case 0x4D: ev.code = KEY_right; break;
-
             case 0x52: ev.code = KEY_insert; break;
             case 0x53: ev.code = KEY_delete; break;
             case 0x47: ev.code = KEY_home; break;
@@ -122,10 +182,44 @@ struct key_event scancode_to_keyevent(uint8_t sc)
             case 0x49: ev.code = KEY_pageup; break;
             case 0x51: ev.code = KEY_pagedown; break;
 
-            case 0x5B: ev.code = KEY_cmd; break; // left GUI
-            case 0x5C: ev.code = KEY_cmd; break; // right GUI
+            /* Keypad */
+            case 0x35: ev.code = KEY_kp_slash; break;
+            case 0x1C: ev.code = KEY_kp_enter; break;
 
-            default: ev.code = KEY_none; break;
+            /* Print screen */
+            case 0x37: ev.code = KEY_printscreen; break;
+
+            /* Power */
+            case 0x5E: ev.code = KEY_power; break;
+            case 0x5F: ev.code = KEY_sleep; break;
+            case 0x63: ev.code = KEY_wake; break;
+
+            /* Brightness */
+            case 0x4C: ev.code = KEY_brightness_down; break;
+            case 0x54: ev.code = KEY_brightness_up; break;
+
+            /* Media */
+            case 0x20: ev.code = KEY_mute; break;
+            case 0x2E: ev.code = KEY_volume_down; break;
+            case 0x30: ev.code = KEY_volume_up; break;
+            case 0x22: ev.code = KEY_media_play_pause; break;
+            case 0x24: ev.code = KEY_media_stop; break;
+            case 0x10: ev.code = KEY_media_prev; break;
+            case 0x19: ev.code = KEY_media_next; break;
+            case 0x2D: ev.code = KEY_eject; break;
+
+            /* Application launch */
+            case 0x21: ev.code = KEY_calculator; break;
+            case 0x6C: ev.code = KEY_mail; break;
+            case 0x6B: ev.code = KEY_my_computer; break;
+
+            /* Browser */
+            case 0x32: ev.code = KEY_browser_home; break;
+            
+            case 0x65: ev.code = KEY_browser_search; break;
+            case 0x66: ev.code = KEY_browser_favorites; break;
+
+            default: break;
         }
 
         extended = false;
@@ -133,6 +227,7 @@ struct key_event scancode_to_keyevent(uint8_t sc)
 
     return ev;
 }
+
 
 void ps2keyboard_handler_thread(){
     while(1){
@@ -144,6 +239,15 @@ void ps2keyboard_handler_thread(){
 
         struct key_event ev = scancode_to_keyevent(scancode);
         if (ev.code != KEY_none) {
+            if (ev.pressed) {
+                if (key_down[ev.code]) {
+                    continue;
+                }
+                key_down[ev.code] = true;
+            } else {
+                key_down[ev.code] = false;
+            }
+
             handle_key_event(&ev);
         }
     }
@@ -153,7 +257,7 @@ task_t* dispatch_task;
 void ps2keyboard_init() {
     ringbuf_init(&kbd_buf, kbd_storage, sizeof(kbd_storage));
     dispatch_task = create_ktask((void*)ps2keyboard_handler_thread, 0);
-    serial_print("PS/2 keyboard initialized\n");
+    serial_print("[KRNL_DRIVER:PS2] PS/2 keyboard initialized\n");
     // set IRQ handler for keyboard (IRQ1)
 }
 

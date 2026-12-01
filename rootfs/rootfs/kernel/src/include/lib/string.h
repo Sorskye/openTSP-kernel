@@ -12,6 +12,9 @@ char* strncpy(char* dest, const char* src, size_t n);
 size_t strlen(char *str);
 char* strconcat(char *out, const char *fmt, ...);
 char* strrchr(const char* s, int c);
+char* itoa(int num, char* str, int base);
+int atoi(const char *str);
+long strtol(const char *nptr, char **endptr, int base);
 
 char* strstr(const char* haystack, const char* needle);
 char* strformat(const char *fmt, ...);

@@ -1,5 +1,6 @@
 #pragma once
 #include "types.h"
+#include "multiboot.h"
 
 #ifndef VMM_H
 #define VMM_H
@@ -14,6 +15,7 @@
 #define PAGE_DIRTY          0x040
 #define PAGE_4MB            0x080
 #define PAGE_GLOBAL         0x100
+#define PAGE_COW            0x200
 #define PAGE_FRAME_MASK 0xFFFFF000U
 
 #define SUPERVISOR_MIN_VHEAP_SIZE (1024*1024) // 1MiB
@@ -23,6 +25,7 @@
 
 #define USER_STACK_TOP 0x50000000
 #define USER_STACK_BASE  (USER_STACK_TOP - PAGE_SIZE)
+#define USER_STACK_SIZE  (8U * PAGE_SIZE)
 extern volatile uint32_t supervisor_vm_start;
 
 // TODO implement pte into vmm.c
@@ -64,6 +67,11 @@ void vm_map_region(vm_env_t *vm_env, uint32_t virt, uint32_t phys, uint32_t size
 void *vmm_map_temp(uint32_t phys_addr);
 void     vmm_unmap_temp(void);
 uint32_t vmm_get_phys(vm_env_t *vm_env, uint32_t virt_addr);
+int vmm_copy_from_user(vm_env_t *vm_env, void *dst, uint32_t src, size_t size);
+int vmm_copy_to_env(vm_env_t *vm_env, uint32_t dst, const void *src, size_t size);
+vm_env_t *vm_env_clone(vm_env_t *parent);
+void vm_env_destroy(vm_env_t *vm_env);
+
 
 // return supervisor vmenv pageing 0 only
 vm_env_t *getSupervisorVmEnv();

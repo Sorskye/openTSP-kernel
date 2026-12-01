@@ -2,9 +2,12 @@
 #include "stdio.h"
 #include "string.h"
 #include "serial.h"
-#include "memory.h"
+#include "vmm.h"
 #include "video.h"
 #include "bitmap.h"
+#include "vfs.h"
+
+#include "syscall.h"
 
 static uint16_t rd16(const uint8_t* p)
 {
@@ -270,7 +273,7 @@ static struct image *bmp_decode_to_rgba32(const void *data, size_t size)
 
 bool bmp_load_image(const char *path, struct image *out)
 {
-    int fd;
+    struct file* file;
     char *file_data;
     size_t file_size;
     struct image *decoded;
@@ -283,14 +286,16 @@ bool bmp_load_image(const char *path, struct image *out)
         return false;
     }
 
-    fd = fopen(path, strlen(path), "r");
-    if (fd < 0) {
+    file = vfs_open(path,0);
+    if (file < 0) {
         serial_print("bmp: fopen failed\n");
         return false;
     }
 
-    file_data = fread(fd, &file_size);
-    fclose(fd);
+    uint32_t read_bytes = vfs_read(file, file_data ,file_size);
+    vfs_close(file);
+
+    serial_print("bmp: %s size=%d\n", path, file_size);
 
     if (!file_data) {
         serial_print("bmp: fread failed\n");
@@ -321,7 +326,7 @@ bool bmp_load_image(const char *path, struct image *out)
 
 struct image *bmp_load_image_alloc(const char *path, const struct pixel_format *fmt)
 {
-    int fd;
+    struct file* file;
     char *file_data;
     size_t file_size;
     struct image *decoded;
@@ -330,14 +335,18 @@ struct image *bmp_load_image_alloc(const char *path, const struct pixel_format *
     if (!path || !fmt)
         return NULL;
 
-    fd = fopen(path, strlen(path), "r");
-    if (fd < 0) {
-        serial_print("bmp: fopen failed\n");
+    file = vfs_open(path, O_RDWR);
+    if (!file || !file->inode) {
+        serial_print("bmp: fopen failed for %s\n", path);
         return NULL;
     }
 
-    file_data = fread(fd, &file_size);
-    fclose(fd);
+    file_size = file->inode->size;
+
+    file_data = kmalloc(file_size);
+    size_t read_bytes = vfs_read(file, file_data, file_size);
+    vfs_close(file);
+   
 
     if (!file_data) {
         serial_print("bmp: fread failed\n");

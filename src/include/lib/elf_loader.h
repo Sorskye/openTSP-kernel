@@ -20,11 +20,9 @@ typedef struct {
  * space -- it's safe to call for a process that isn't running yet, which is
  * the normal case (you're building it from inside process_spawn()).
  *
- * Returns 0 on success and fills *out. Returns -1 on failure (bad path, bad
- * ELF, out of memory). On failure some frames may already be mapped into
- * vm_env -- don't try to hand-unwind that here, just destroy the process
- * through your normal teardown path, which should already free every frame
- * referenced by its page directory.
+ * Returns 0 on success and fills *out. On failure it returns a negative
+ * errno value; frames already mapped into vm_env remain owned by that
+ * environment, so the caller must destroy it.
  */
 int elf_load(const char *path, vm_env_t *vm_env, elf_load_result_t *out);
 

@@ -2,7 +2,7 @@
 #define FRAMEBUFFER_H
 
 #include "types.h"
-#include "pmm.h" // for multiboot info
+#include "multiboot.h"
 #include "pixel_format.h"
 
 
@@ -20,7 +20,7 @@ struct framebuffer {
 
 
 uint32_t fb_make_color(struct framebuffer fb, uint8_t r, uint8_t g, uint8_t b);
-void framebuffer_init();
+void framebuffer_init(const struct multiboot_info *mbinfo);
 struct framebuffer get_framebuffer();
 struct framebuffer allocate_framebuffer(struct framebuffer reference_framebuffer);
 

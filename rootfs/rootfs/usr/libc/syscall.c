@@ -16,15 +16,16 @@
 #define SYS_CLOSE 3
 #define SYS_GETPID 4
 #define SYS_LSEEK 8
+#define SYS_GETDENTS 141
 #define SYS_BRK 12
 #define SYS_YIELD 24
 #define SYS_EXIT 60
 
 /* New syscall numbers (follow the x86_64 Linux numbering like the rest).
  * Change these if your kernel uses different ones. */
-#define SYS_FORK 57     /* reserved: not used yet, fork() is a placeholder   */
-#define SYS_EXECVE 59   /* reserved: not used yet, execve() is a placeholder */
-#define SYS_WAIT4 61    /* reserved: not used yet, wait*() are placeholders  */
+#define SYS_FORK 57
+#define SYS_EXECVE 59
+#define SYS_WAIT4 61
 #define SYS_GETCWD 79   /* implemented: getcwd(buf, size)                    */
 #define SYS_CHDIR 80    /* implemented: chdir(path)                          */
 
@@ -92,6 +93,17 @@ int read(int fd, void *buffer, size_t size)
 {
   return syscall_error(syscall3(SYS_READ, (uint32_t)fd,
                   (uint32_t)(uintptr_t)buffer, (uint32_t)size));
+}
+
+int getdents(int fd, void *buffer, size_t size)
+{
+  int result = syscall3(SYS_GETDENTS, (uint32_t)fd,
+                       (uint32_t)(uintptr_t)buffer, (uint32_t)size);
+  if (result < 0) {
+    errno = -result;
+    return -1;
+  }
+  return result;
 }
 
 int write(int fd, const void *buffer, size_t size)
@@ -198,37 +210,45 @@ int link(const char *old_path, const char *new_path)
   return -1;
 }
 
-/* ---- Process control (placeholders) ---------------------------------- */
+/* ---- Process control ------------------------------------------------- */
 
 int fork(void)
 {
-  errno = ENOSYS;
-  return -1;
+  return syscall_error(syscall0(SYS_FORK));
 }
 
 int execve(const char *path, char *const argv[], char *const envp[])
 {
-  (void)path;
-  (void)argv;
-  (void)envp;
-  errno = ENOSYS;
-  return -1;
+  int result;
+
+  if (!path || !argv || !envp) {
+    errno = EFAULT;
+    return -1;
+  }
+
+  result = syscall3(SYS_EXECVE, (uint32_t)(uintptr_t)path,
+                   (uint32_t)(uintptr_t)argv, (uint32_t)(uintptr_t)envp);
+  if (result < 0) {
+    errno = -result;
+    return -1;
+  }
+  return result;
 }
 
 int wait(int *status)
 {
-  (void)status;
-  errno = ECHILD;
-  return -1;
+  return waitpid(-1, status, 0);
 }
 
 int waitpid(int pid, int *status, int options)
 {
-  (void)pid;
-  (void)status;
-  (void)options;
-  errno = ECHILD;
-  return -1;
+  int result = syscall3(SYS_WAIT4, (uint32_t)pid,
+                        (uint32_t)(uintptr_t)status, (uint32_t)options);
+  if (result < 0) {
+    errno = -result;
+    return -1;
+  }
+  return result;
 }
 
 /* ---- Working directory (implemented) ---------------------------------- */

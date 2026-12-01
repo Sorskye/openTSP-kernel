@@ -2,8 +2,8 @@
 #include "types.h"
 #include "vga-textmode.h"
 #include "io.h"
-#include "memory.h"
-#include "kerror.h"
+#include "vmm.h"
+#include "debug.h"
 #include "spinlock.h"
 #include "string.h"
 
@@ -88,6 +88,7 @@ static inline void vga_load_default_palette() {
 
 void vga_init(){
     vga_framebuffer = alloc_framebuffer();
+    
     
     //vga_enable_blink();
   

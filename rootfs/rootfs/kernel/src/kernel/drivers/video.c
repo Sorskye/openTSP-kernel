@@ -2,7 +2,7 @@
 #include "video.h"
 #include "serial.h"
 #include "string.h"
-
+#include "vmm.h"
 
 /* ----------------------------------------------------------
  * Helpers
@@ -10,7 +10,7 @@
 
 static inline uint32_t bytes_per_pixel(const struct image *img)
 {
-    return img->fmt.bpp / 8;
+    return (img->fmt.bpp + 7) / 8;
 }
 
 static inline bool fmt_equal(const struct pixel_format *a, const struct pixel_format *b)
@@ -155,6 +155,7 @@ struct color_rgba image_get_pixel(const struct image *img, uint32_t x, uint32_t 
     case 8:
         pixel = p[0];
         break;
+    case 15:
     case 16:
         pixel = (uint32_t)p[0]
               | ((uint32_t)p[1] << 8);
@@ -360,6 +361,34 @@ void copy_rect(struct image *src,
 
     if (w <= 0 || h <= 0) return;
 
+    if (src->addr && dst->addr && fmt_equal(&src->fmt, &dst->fmt)) {
+        size_t row_bytes = (size_t)w * bytes_per_pixel(src);
+        bool same_buffer = src->addr == dst->addr;
+        int first_row = 0;
+        int row_step = 1;
+
+        if (same_buffer && dst_y > src_y && dst_y < src_y + h) {
+            first_row = h - 1;
+            row_step = -1;
+        }
+
+        for (int row = 0; row < h; row++) {
+            int y = first_row + row * row_step;
+            uint8_t *s = (uint8_t *)src->addr +
+                         (size_t)(src_y + y) * src->pitch +
+                         (size_t)src_x * bytes_per_pixel(src);
+            uint8_t *d = (uint8_t *)dst->addr +
+                         (size_t)(dst_y + y) * dst->pitch +
+                         (size_t)dst_x * bytes_per_pixel(dst);
+
+            if (same_buffer)
+                memmove(d, s, row_bytes);
+            else
+                memcpy(d, s, row_bytes);
+        }
+        return;
+    }
+
     for (int iy = 0; iy < h; iy++) {
         for (int ix = 0; ix < w; ix++) {
             struct color_rgba c = image_get_pixel(src, src_x + ix, src_y + iy);
@@ -452,12 +481,13 @@ struct image *image_create(uint32_t width, uint32_t height, const struct pixel_f
 {
     if (!fmt) return NULL;
     if (width == 0 || height == 0) return NULL;
-    if (fmt->bpp == 0 || (fmt->bpp % 8) != 0) return NULL;
+    if (fmt->bpp != 8 && fmt->bpp != 15 && fmt->bpp != 16 &&
+        fmt->bpp != 24 && fmt->bpp != 32) return NULL;
 
     struct image *img = kmalloc(sizeof(struct image));
     if (!img) return NULL;
 
-    uint32_t bpp_bytes = fmt->bpp / 8;
+    uint32_t bpp_bytes = (fmt->bpp + 7) / 8;
     img->width = width;
     img->height = height;
     img->pitch = width * bpp_bytes;

@@ -14,10 +14,8 @@ extern inSyscall
 
 extern task_t
 
-
 global irq_timer_stub
 global task_trampoline
-global user_task_trampoline
 
 extern current_task
 extern scheduler_tick
@@ -67,13 +65,6 @@ isr_handler_stub:
     iret
 
 
-user_task_trampoline:
-    call ebx          ; ebx == entry, delivered via the fake pusha frame
-    mov eax, 60     ; 60 = SYSEXIT
-    int 0x80          
-.hang:
-    jmp .hang          ; should never be reached
-
 task_trampoline:
     ;;ebx = entry point — loaded here by the fake register
     ; push eax: could be arguments
@@ -84,7 +75,17 @@ task_trampoline:
 task_exit_stub:
     cli
     inc dword [in_interrupt]
-    pusha                      ; saved but irrelevant, task is dying
+    pusha
+    push ds
+    push es
+    push fs
+    push gs
+
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
 
     mov eax, [current_task]
     mov [eax], esp             ; harmless — this task's esp is never restored again
@@ -100,24 +101,31 @@ common_schedule_return:
     jz .load_next_task
     mov esp, [eax]
 .load_next_task:
+    pop gs
+    pop fs
+    pop es
+    pop ds
     popa
-    test dword [esp+4], 3
-    jz .kernel_return
-    push eax
-    mov ax, 0x23
-    mov ds, ax
-    mov es, ax
-    mov fs, ax
-    mov gs, ax
-    pop eax
-.kernel_return:
+    add esp, 8
     dec dword [in_interrupt]
     iret
 
 irq_timer_stub:
     cli
     inc dword [in_interrupt]
+    push 0
+    push 32
     pusha
+    push ds
+    push es
+    push fs
+    push gs
+
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
 
     mov eax, [current_task]
     test eax, eax
@@ -168,7 +176,6 @@ irq_common_stub:
     iret
 
 syscall_common_stub:
-    
     pusha
     push ds
     push es
@@ -186,16 +193,11 @@ syscall_common_stub:
     call syscall_handler
     add esp, 4
 
-    ; return value in eax
-    ; syscall_handler returns uint32_t in eax automatically by ABI
-
     pop gs
     pop fs
     pop es
     pop ds
-
     popa
-
     add esp, 8
     iret
 

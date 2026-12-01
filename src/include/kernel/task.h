@@ -28,6 +28,7 @@ extern volatile uint32_t system_ticks;
 #define TASK_EXITED 4
 
 struct process;
+struct cpu_regs_syscall;
 
 typedef enum {
     TASK_KERNEL = 0,
@@ -68,6 +69,13 @@ typedef struct process {
     
     file_t* fd_table[MAX_FD];
     struct inode* cwd;
+
+    struct process *parent;
+    struct process *children;
+    struct process *next_sibling;
+    task_t *waiter;
+    uint32_t wait_status;
+    bool exited;
 } process_t;
 
 
@@ -88,7 +96,13 @@ void start_scheduling(void);
 void stop_scheduling(void);
 void task_exit(task_t *task);
 void process_exit(process_t* process);
+void process_exit_with_status(process_t *process, int status);
+void process_exit_signaled(process_t *process, int signal);
 void trigger_schedule();
+int sys_fork(struct cpu_regs_syscall *frame);
+int sys_waitpid(int pid, uint32_t status_address, int options);
+int sys_execve(const char *path, char *const argv[], char *const envp[],
+               struct cpu_regs_syscall *frame);
 
 uint32_t get_task_table(task_t* tasktable);
 uint32_t get_task_count();

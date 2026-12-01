@@ -1,53 +1,72 @@
 section .multiboot
-align 4
+align 8
 
-; --- Constants ---
-MULTIBOOT_MAGIC     equ 0x1BADB002
-MULTIBOOT_FLAGS     equ (1 << 0) | (1 << 1) | (1 << 2)   ; add framebuffer flag
-MULTIBOOT_CHECKSUM  equ -(MULTIBOOT_MAGIC + MULTIBOOT_FLAGS)
+MULTIBOOT2_HEADER_MAGIC equ 0xE85250D6
+MULTIBOOT2_HEADER_ARCH  equ 0
+KERNEL_PDE_INDEX        equ (0xC0000000 >> 22)
 
-; Framebuffer settings
-FB_WIDTH  equ 1920
-FB_HEIGHT equ 1080
-FB_DEPTH  equ 32
+multiboot2_header_start:
+    dd MULTIBOOT2_HEADER_MAGIC
+    dd MULTIBOOT2_HEADER_ARCH
+    dd multiboot2_header_end - multiboot2_header_start
+    dd -(MULTIBOOT2_HEADER_MAGIC + MULTIBOOT2_HEADER_ARCH + (multiboot2_header_end - multiboot2_header_start))
 
+    ; Leave the mode unconstrained so GRUB's configuration selects it.
+    dw 5
+    dw 0
+    dd 20
+    dd 0
+    dd 0
+    dd 0
 
-; header
-dd MULTIBOOT_MAGIC
-dd MULTIBOOT_FLAGS
-dd MULTIBOOT_CHECKSUM
+align 8
+    dw 0
+    dw 0
+    dd 8
+multiboot2_header_end:
 
-
-
-; framebuffer request
-dd FB_WIDTH
-dd FB_HEIGHT
-dd FB_DEPTH
-
-section .text
+section .boot.text
 align 4
 bits 32
 
-extern kernel_main
+extern kernel_bootstrap
 extern GDT_install
+extern tss_init
 extern IDT_install
 extern no_sse
 
 global _start
 global gdt_flush
-global page_directory
-global page_tables
+global tss_flush
+
+global bootstrap_page_directory
+global bootstrap_page_tables
 global stack_bottom
 global stack_top
 
-global page_directory_start
-global page_directory_end
-global page_tables_start
-global page_tables_end
+global bootstrap_page_directory_start
+global bootstrap_page_directory_end
+global bootstrap_page_tables_start
+global bootstrap_page_tables_end
+
+
+extern BOOTSTRAP_PAGE_TABLE_COUNT
+
+tss_flush:
+    mov ax, 0x28
+    ltr ax
+    ret
 
 gdt_flush:
     mov eax, [esp + 4]
     lgdt [eax]
+
+     mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    mov ss, ax
 
     jmp 0x08:flush_cs_reload
 
@@ -66,9 +85,13 @@ _start:
     ; Set temporary stack
     mov esp, stack_top
 
-    ; Save multiboot registers before clobbering
+    ; Save Multiboot 2 registers before clobbering
     mov [mb_magic], eax
     mov [mb_info], ebx
+
+    mov dx, 0x3F8
+    mov al, '*'
+    out dx, al
 
     
 
@@ -89,22 +112,16 @@ _start:
     or  eax, (1 << 10)      ; OSXMMEXCPT
     mov cr4, eax
 
-    ; set GDT and IDT
-    call GDT_install
-    call IDT_install
-
-     
-
     ; Zero page directory
-    mov edi, page_directory
+    mov edi, bootstrap_page_directory
     xor eax, eax
     mov ecx, 1024
     rep stosd
 
     ; Zero early page tables (16 tables = 64 MiB)
-    mov edi, page_tables
+    mov edi, bootstrap_page_tables
     xor eax, eax
-    mov ecx, (16 * 4096) / 4
+    mov ecx, (BOOTSTRAP_PAGE_TABLE_COUNT * 1024) 
     rep stosd
 
     ; Build identity map for first 64 MiB
@@ -117,41 +134,62 @@ _start:
     
 
 .setup_pd_loop:
-    cmp esi, 16   ; 512 MiB;cmp esi, 16
+    cmp esi, BOOTSTRAP_PAGE_TABLE_COUNT   ; tables to identity map
     jge .paging_ready
 
-    ; PT address = early_page_tables + esi*4096
-    mov eax, page_tables
+    ; compute address of this PT: page_tables + esi*4096
+    mov eax, bootstrap_page_tables
     mov edx, esi
-    shl edx, 12
+    shl edx, 12 ; esi * 4096
     add eax, edx
 
-    ; PDE = PT address | present | writable
+    ; make the PDE point to that PT, present+writable
     mov edx, eax
-    and edx, 0xFFFFF000
-    or edx, 0x3
-    mov [page_directory + esi*4], edx
+    and edx, 0xFFFFF000 ; ensure lower 12 bits are zero
+    or edx, 0x3 ; present + writable
+    mov [bootstrap_page_directory + esi*4], edx
 
     ; Fill page table with 1024 identity-mapped pages
-    mov edi, eax
+    mov edi, eax    ;pointer to PT
     mov ecx, 1024
 
 .fill_pt_loop:
     mov edx, ebx
-    or edx, 0x3
+    or edx, 0x3 ; physical address + present + writable
     mov [edi], edx
 
-    add ebx, 0x1000
-    add edi, 4
+    add ebx, 0x1000 ;next physical page
+    add edi, 4  ;next entry in page table
     loop .fill_pt_loop
 
     inc esi
     jmp .setup_pd_loop
 
 .paging_ready:
+    xor esi, esi
+
+.setup_high_pd_loop:
+    cmp esi, BOOTSTRAP_PAGE_TABLE_COUNT
+    jge .high_paging_ready
+
+    mov eax, bootstrap_page_tables
+    mov edx, esi
+    shl edx, 12
+    add eax, edx
+    or eax, 0x3
+
+    mov edx, KERNEL_PDE_INDEX
+    add edx, esi
+    mov [bootstrap_page_directory + edx*4], eax
+
+    inc esi
+    jmp .setup_high_pd_loop
+
+.high_paging_ready:
+
     ; Load page directory into CR3
   
-    mov eax, page_directory
+    mov eax, bootstrap_page_directory
     test eax, 0xFFF
     jnz .bad_alignment
     mov cr3, eax
@@ -167,12 +205,23 @@ _start:
     jmp .after_paging
 
 .after_paging:
-   
-    ; Restore multiboot args and call C
+    mov dx, 0x3F8
+    mov al, '('
+    out dx, al
+
+    call GDT_install
+    call tss_init
+    call IDT_install
+
+    mov dx, 0x3F8
+    mov al, ')'
+    out dx, al
+
+    ; Restore Multiboot 2 arguments and call C
     push dword [mb_info]
     push dword [mb_magic]
     
-    call kernel_main
+    call kernel_bootstrap
     add esp, 8
     
 .bad_alignment:
@@ -183,27 +232,26 @@ _start:
     hlt
     jmp .hang
 
-section .bss
 
 
 
-section .paging align=4096
+section .boot.paging align=4096
 
+BOOTSTRAP_PAGE_TABLE_COUNT equ 16
 
-page_directory_start:
-page_directory:
+bootstrap_page_directory_start:
+bootstrap_page_directory:
     resb 4096
-page_directory_end:
-
+bootstrap_page_directory_end:
 
 align 4096
 
-page_tables_start:
-page_tables:
-    resb 16 * 4096   ; 512 MiB mapping
-page_tables_end:
+bootstrap_page_tables_start:
+bootstrap_page_tables:
+    resb 4096 * BOOTSTRAP_PAGE_TABLE_COUNT   ; reserve space for bootstrap page tables 
+bootstrap_page_tables_end:
 
-section .bss align=16
+section .boot.bss align=16
 
 align 16
 mb_magic:
@@ -211,7 +259,6 @@ mb_magic:
 
 mb_info:
     resd 1
-
 
 align 16
 stack_bottom:

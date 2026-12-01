@@ -13,11 +13,13 @@
 #include "debug.h"
 
 #define KERR_EIO 5
+#define KERR_EBADF 9
 #define KERR_EFAULT 14
 #define KERR_ENOENT 2
 #define KERR_ENOTDIR 20
 #define KERR_EINVAL 22
 #define KERR_ERANGE 34
+#define KERR_EOVERFLOW 75
 
 
 file_t* file_alloc() {
@@ -28,6 +30,8 @@ file_t* file_alloc() {
     f->ref_count = 1;
     return f;
 }
+
+
 
 int fd_alloc(struct process* proc, file_t* file) {
     for (int i = 0; i < MAX_FD; i++) {
@@ -348,6 +352,46 @@ int sys_readdir(int fd, dirent_t* out) {
 
     file->offset++;
     return 0;
+}
+
+int sys_getdents(int fd, dirent_t* buffer, size_t size)
+{
+    if (fd < 0 || fd >= MAX_FD || !current_process)
+        return -KERR_EBADF;
+
+    file_t* file = current_process->fd_table[fd];
+    if (!file || !file->inode)
+        return -KERR_EBADF;
+    if (!buffer)
+        return -KERR_EFAULT;
+    if (file->inode->type != INODE_DIR)
+        return -KERR_ENOTDIR;
+    if (!file->inode->inode_ops || !file->inode->inode_ops->readdir)
+        return -KERR_EIO;
+    if (size == 0)
+        return 0;
+    if (size < sizeof(*buffer))
+        return -KERR_EINVAL;
+
+    size_t entry_count = size / sizeof(*buffer);
+    if (entry_count > (size_t)INT_MAX / sizeof(*buffer))
+        entry_count = (size_t)INT_MAX / sizeof(*buffer);
+
+    size_t entries_read = 0;
+    while (entries_read < entry_count) {
+        if (file->offset > (size_t)INT_MAX)
+            return entries_read ? (int)(entries_read * sizeof(*buffer)) : -KERR_EOVERFLOW;
+
+        int result = file->inode->inode_ops->readdir(
+            file->inode, &buffer[entries_read], (int)file->offset);
+        if (result < 0)
+            break;
+
+        file->offset++;
+        entries_read++;
+    }
+
+    return (int)(entries_read * sizeof(*buffer));
 }
 
 

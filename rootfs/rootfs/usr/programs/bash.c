@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/wait.h>
 
 /* ------------------------------------------------------------------ */
 /* Limits                                                              */
@@ -77,11 +78,11 @@ static void err_puts(const char *s) { fd_puts(2, s); }
 /* Prints "bash: a b c\n" to stderr; NULL parts are skipped. */
 static void err3(const char *a, const char *b, const char *c)
 {
-  err_puts("bash: ");
+  err_puts("$RED$bash: ");
   if (a) err_puts(a);
   if (b) err_puts(b);
   if (c) err_puts(c);
-  err_puts("\n");
+  err_puts("$RESET$\n");
 }
 
 static void int_to_str(int value, char *buf)
@@ -821,10 +822,136 @@ static void free_envp(char **envp)
  *     pid = spawn(path, argv, envp); waitpid(pid, &status, 0);
  * =====================================================================
  */
+#define EXEC_PATH_MAX 256
+
+/* Returns 1 if `path` can be opened for reading (we have no stat/access). */
+static int file_exists(const char *path)
+{
+  int fd = open(path, O_RDONLY);
+  if (fd < 0)
+    return 0;
+  close(fd);
+  return 1;
+}
+
+/*
+ * Resolves a command name to a path in `out`.
+ *  - names containing '/' are used as-is
+ *  - otherwise each directory in $PATH is tried in order
+ * Returns 0 if found, -1 if not found.
+ */
+static int find_in_path(const char *name, char *out, size_t size)
+{
+  const char *p;
+  size_t nlen = strlen(name);
+
+  if (strchr(name, '/')) {
+    if (nlen >= size)
+      return -1;
+    memcpy(out, name, nlen + 1);
+    return file_exists(out) ? 0 : -1;
+  }
+
+  p = get_var("PATH");
+  if (!p)
+    p = "/bin";
+
+  for (;;) {
+    const char *end = strchr(p, ':');
+    size_t dlen = end ? (size_t)(end - p) : strlen(p);
+
+    /* dir + '/' + name + NUL must fit */
+    if (dlen + 1 + nlen + 1 <= size) {
+      size_t pos = 0;
+
+      if (dlen == 0) {
+        /* empty PATH entry means current directory */
+        out[pos++] = '.';
+      } else {
+        memcpy(out, p, dlen);
+        pos = dlen;
+      }
+      if (out[pos - 1] != '/')
+        out[pos++] = '/';
+      memcpy(out + pos, name, nlen + 1);
+
+      if (file_exists(out))
+        return 0;
+    }
+
+    if (!end)
+      break;
+    p = end + 1;
+  }
+  return -1;
+}
+
 static int external_command(struct command *cmd)
 {
-  err3(cmd->argv[0], ": running external programs is not implemented yet", NULL);
-  return 127;
+  char path[EXEC_PATH_MAX];
+  char **envp;
+  int pid, wstatus = 0;
+
+  if (find_in_path(cmd->argv[0], path, sizeof(path)) < 0) {
+    err3(cmd->argv[0], ": command not found", NULL);
+    return 127;
+  }
+
+  envp = build_envp();
+  if (!envp) {
+    err3("out of memory", NULL, NULL);
+    return 1;
+  }
+
+  pid = fork();
+  if (pid < 0) {
+    err3("fork failed", NULL, NULL);
+    free_envp(envp);
+    return 1;
+  }
+
+  if (pid == 0) {
+    /*
+     * Child. Redirections without dup2(): POSIX guarantees open() returns
+     * the lowest free descriptor, so close(0)/close(1) and then open()
+     * lands exactly on 0/1. The fd number is checked to be safe.
+     */
+    if (cmd->in_path) {
+      close(0);
+      if (open(cmd->in_path, O_RDONLY) != 0) {
+        err3(cmd->in_path, ": cannot open for reading", NULL);
+        _exit(1);
+      }
+    }
+    if (cmd->out_path) {
+      int flags = O_WRONLY | O_CREAT | (cmd->append ? O_APPEND : O_TRUNC);
+      close(1);
+      if (open(cmd->out_path, flags, 0644) != 1) {
+        err3(cmd->out_path, ": cannot open for writing", NULL);
+        _exit(1);
+      }
+    }
+
+    execve(path, cmd->argv, envp);
+
+    /* Only reached if execve failed. */
+    err3(cmd->argv[0], ": cannot execute", NULL);
+    _exit(126);
+  }
+
+  /* Parent. */
+  free_envp(envp);
+
+  if (waitpid(pid, &wstatus, 0) < 0) {
+    err3("waitpid failed", NULL, NULL);
+    return 1;
+  }
+
+  if (WIFEXITED(wstatus))
+    return WEXITSTATUS(wstatus);
+  if (WIFSIGNALED(wstatus))
+    return 128 + WTERMSIG(wstatus);
+  return 1;
 }
 
 static int run_command(struct command *cmd)
@@ -1057,7 +1184,7 @@ static void print_prompt(void)
     fd_puts(1, cwd);
   else
     fd_puts(1, "?");
-  fd_puts(1, "$ ");
+  fd_puts(1, "$BLUE$$ $RESET$");
 }
 
 /* Returns line length, or -1 on end of input. */
@@ -1116,7 +1243,7 @@ int main(int argc, char **argv)
     return last_status;
   }
 
-  fd_puts(1, "Type 'help' to list builtins.\n");
+  fd_puts(1, "$GREEN$Type 'help' to list builtins.\n$RESET$");
 
   while (!should_exit) {
     print_prompt();

@@ -32,7 +32,6 @@ void tss_init() {
     gdt_set_tss(5, (uint32_t)&tss_entry, sizeof(tss_entry) - 1);
 
     tss_flush();
-    serial_print("TSS initialized\n");
 }
 
 void tss_set_kernel_stack(uint32_t kernel_esp) {

@@ -4,6 +4,7 @@
 #include "string.h"
 #include "serial.h"
 #include "vmm.h"
+#include "task.h"
 
 
 
@@ -38,7 +39,7 @@ struct inode* vfs_lookup(const char* path, struct inode* base){
     if (!root_inode || !path)
         return NULL;
 
-    /* absolute paths only */
+    /* Absolute paths start at root; relative paths start at base. */
     if (*path == '/')
     {
         base = root_inode;
@@ -131,8 +132,12 @@ struct file *vfs_open(const char *path, int flags){
     
     struct inode* inode;
     struct file* file;
+    struct inode* base = root_inode;
 
-    inode = vfs_lookup(path, root_inode);
+    if (path && path[0] != '/' && current_process && current_process->cwd)
+        base = current_process->cwd;
+
+    inode = vfs_lookup(path, base);
 
     if (!inode && flags & O_CREAT) {
         inode = vfs_creat_inode(INODE_FILE);

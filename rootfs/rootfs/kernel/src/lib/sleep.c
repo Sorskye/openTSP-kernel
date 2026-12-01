@@ -1,6 +1,6 @@
 #include "pit.h"
 #include "task.h"
-#include "kerror.h"
+
 
 extern void scheduler_switch_now(void);
 

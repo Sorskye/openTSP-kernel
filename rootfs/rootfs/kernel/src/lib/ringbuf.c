@@ -1,6 +1,6 @@
 #include "types.h"
 #include "ringbuf.h"
-#include "kerror.h"
+
 
 static inline uint32_t next_index(const ringbuf_t *rb, uint32_t idx) {
     if (rb->size != 0) {

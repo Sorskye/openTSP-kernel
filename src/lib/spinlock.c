@@ -18,7 +18,7 @@ void spinlock_acquire(spinlock_t *lock){
 
     uint32_t count = 0;
     while(xchg(&lock->locked, 1)){
-        if(count > 999999){serial_print("SPINLOCK INPATIENCE\n"); count = 0;}
+        if(count > 999999){serial_print("[SPINLOCK] LOCK VIOLATION\n"); count = 0;}
         count++;
         __asm__ __volatile__("pause");
     }

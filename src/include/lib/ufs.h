@@ -19,8 +19,6 @@
 #define O_APPEND     0x0010
 #define O_BINARY    0x0020
 
-
-
 //inode
 
 typedef enum {
@@ -85,6 +83,8 @@ file_t* file_open(const char* path, int flags);
 int sys_open(const char* path, int flags);
 int sys_close(int fd);
 int sys_read(int fd, void* buf, size_t size);
+/* Reads whole dirent_t records; size and the result are byte counts. */
+int sys_getdents(int fd, dirent_t* buffer, size_t size);
 int sys_write(int fd, const void* buf, size_t size);
 int sys_create(const char* path);
 

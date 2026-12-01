@@ -28,6 +28,10 @@ GEN_OBJ := $(GEN_C:.c=.o)
 OBJ := $(C_SOURCES:$(SRC_DIR)/%.c=$(BUILD_DIR)/%.o) \
        $(ASM_SOURCES:$(SRC_DIR)/%.asm=$(BUILD_DIR)/%.o)
 
+LEGACY_PRESET_KERNELS := kernel-1920x1080x32.elf kernel-1600x900x32.elf \
+	kernel-1366x768x32.elf kernel-1280x800x32.elf kernel-1024x768x32.elf \
+	kernel-800x600x32.elf kernel-auto.elf
+
 # === Default Target ===
 all: $(PROJECT_NAME).iso
 
@@ -73,30 +77,16 @@ kernel.bin: kernel.elf
 
 
 # === ISO Creation ===
-$(PROJECT_NAME).iso: kernel.elf
+$(PROJECT_NAME).iso: kernel.elf grub.cfg
 	@mkdir -p $(ISO_DIR)/boot/grub
-	cp kernel.elf $(ISO_DIR)/boot/kernel.elf
+	rm -f $(addprefix $(ISO_DIR)/boot/,$(LEGACY_PRESET_KERNELS))
 	cp tmpfs.img $(ISO_DIR)/boot/tmpfs.img
-	echo 'set timeout=5' > $(ISO_DIR)/boot/grub/grub.cfg
-	echo 'set default=0' >> $(ISO_DIR)/boot/grub/grub.cfg
-	
-	echo 'set gfxmode=1920x1080x32' >> $(ISO_DIR)/boot/grub/grub.cfg
-	# echo 'insmod all_video' >> $(ISO_DIR)/boot/grub/grub.cfg
-
-	
-	echo 'set gfxpayload=keep' >> $(ISO_DIR)/boot/grub/grub.cfg
-	echo 'terminal_output gfxterm' >> $(ISO_DIR)/boot/grub/grub.cfg
-
-	echo "menuentry \"openTSP (all_video)\" { \
-		multiboot /boot/kernel.elf; \
-		module /boot/tmpfs.img tmpfs; \
-		}" >> $(ISO_DIR)/boot/grub/grub.cfg
-
-
+	cp kernel.elf $(ISO_DIR)/boot/kernel.elf
+	cp grub.cfg $(ISO_DIR)/boot/grub/grub.cfg
 	grub-mkrescue -o $@ $(ISO_DIR)
 
 # === Cleanup ===
 clean:
-	rm -rf $(BUILD_DIR) kernel.elf kernel.bin kernel_pass1.elf $(ISO_DIR) $(PROJECT_NAME).iso
+	rm -rf $(BUILD_DIR) kernel.elf $(LEGACY_PRESET_KERNELS) kernel.bin kernel_pass1.elf $(ISO_DIR) $(PROJECT_NAME).iso
 
 .PHONY: all clean

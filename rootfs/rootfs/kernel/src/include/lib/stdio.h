@@ -5,6 +5,8 @@
 #include "types.h"
 void printf(const char *fmt, ...);
 
+int max(int a, int b);
+
 int fopen(const char* path, size_t pathlen, char* flags);
 void fclose(int fd);
 

@@ -342,13 +342,11 @@ struct image *bmp_load_image_alloc(const char *path, const struct pixel_format *
     }
 
     file_size = file->inode->size;
-    serial_print("inode at: 0x%x\n", file->inode);
 
     file_data = kmalloc(file_size);
     size_t read_bytes = vfs_read(file, file_data, file_size);
     vfs_close(file);
    
-    serial_print("bmp alloc: %s readbytes: %d size=%d data=0x%x\n", path,read_bytes ,file_size, file_data);
 
     if (!file_data) {
         serial_print("bmp: fread failed\n");

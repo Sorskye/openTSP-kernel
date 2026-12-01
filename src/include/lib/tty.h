@@ -43,7 +43,7 @@ typedef struct tty{
 } tty_t;
 
 
-
+void tty_input_char(tty_t *tty, char c);
 void tty_write(tty_t* tty, const char c);
 void tty_write_line(tty_t* tty, const char* string);
 char tty_read(tty_t* tty);

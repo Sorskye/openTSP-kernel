@@ -67,19 +67,19 @@ struct inode* set_tmpfs_from_fsimg(void* image_start, size_t image_size)
 
     if (!image_start || image_size == 0) {
         // Create empty root
-        serial_print("[!!!] empty root: ramfs image null start(0x%x) size(%d)\n",p, image_size);
+        serial_print("[TMPFS] (ERROR) empty root: TMPFS image null start(0x%x) size(%d)\n",p, image_size);
         return tmpfs_create_empty_root();
     }
 
     // Load from image
     if (hdr->magic != FSIMG_MAGIC) {
-        serial_print("inode count: %d\n", hdr->inode_count);
-        serial_print("Invalid RAMFS magic: 0x%x\n", hdr->magic);
+        serial_print("[TMPFS] inode count: %d\n", hdr->inode_count);
+        serial_print("[TMPFS] Invalid TMPFS magic: 0x%x\n", hdr->magic);
         return tmpfs_create_empty_root();
     }
 
     if (hdr->inode_count == 0) {
-        serial_print("RAMFS has no inodes\n");
+        serial_print("[TMPFS] (ERROR) TMPFS has no inodes\n");
         return tmpfs_create_empty_root();
     }
 
@@ -91,7 +91,7 @@ struct inode* set_tmpfs_from_fsimg(void* image_start, size_t image_size)
     struct inode** inodes = kzalloc(hdr->inode_count * sizeof(struct inode*));
     
     if (!inodes) {
-        serial_print("Failed to allocate inode array\n");
+        serial_print("[TMPFS] (ERROR) Failed to allocate inode array\n");
         return tmpfs_create_empty_root();
     }
 
@@ -101,7 +101,7 @@ struct inode* set_tmpfs_from_fsimg(void* image_start, size_t image_size)
         inode_type_t type = (fsimg_ino->type == FSIMG_INODE_DIR) ? INODE_DIR : INODE_FILE;
         struct inode* inode = alloc_inode(type);
         if (!inode) {
-            serial_print("Failed to allocate inode %d\n", i);
+            serial_print("[TMPFS] (ERROR) Failed to allocate inode %d\n", i);
             // TODO: cleanup
             return tmpfs_create_empty_root();
         }
@@ -126,7 +126,7 @@ struct inode* set_tmpfs_from_fsimg(void* image_start, size_t image_size)
             if (fsimg_ino->type == FSIMG_INODE_DIR) {
             fsimg_dir* dir = kzalloc(sizeof(fsimg_dir));
             if (!dir) {
-                serial_print("Failed to allocate dir for inode %d\n", i);
+                serial_print("[TMPFS] (ERROR) Failed to allocate dir for inode %d\n", i);
                 return tmpfs_create_empty_root();
             }
 
@@ -138,7 +138,7 @@ struct inode* set_tmpfs_from_fsimg(void* image_start, size_t image_size)
             for (uint32_t j = 0; j < count; j++) {
                 uint32_t child_idx = first + j;
                 if (child_idx >= hdr->inode_count) {
-                    serial_print("Invalid child index %d for inode %d\n", child_idx, i);
+                    serial_print("[TMPFS] (ERROR) Invalid child index %d for inode %d\n", child_idx, i);
                     return tmpfs_create_empty_root();
                 }
                 strcpy(dir->entries[j].name, fsimg_inodes[child_idx].name);
@@ -161,7 +161,7 @@ struct inode* set_tmpfs_from_fsimg(void* image_start, size_t image_size)
             // File
             fsimg_file* file = kzalloc(sizeof(fsimg_file));
             if (!file) {
-                serial_print("Failed to allocate file for inode %d\n", i);
+                serial_print("[TMPFS] (ERROR) Failed to allocate file for inode %d\n", i);
                 return tmpfs_create_empty_root();
             }
             file->data = data_section + fsimg_ino->data_offset;
@@ -174,7 +174,7 @@ struct inode* set_tmpfs_from_fsimg(void* image_start, size_t image_size)
         
     }
 
-    serial_print("successfully setup fs. inodes(%d)\n", hdr->inode_count);
+    serial_print("[TMPFS] successfully setup TMPFS. inodes(%d)\n", hdr->inode_count);
     return inodes[hdr->root_inode];
 }
 
@@ -285,7 +285,6 @@ static int ramfs_read(struct file* file, void* buf, size_t size)
         return 0;
     }
     
-    serial_print("ramfs reading\n");
     fsimg_file* f = file->private_data;
 
     if (file->offset >= f->size) {
@@ -293,16 +292,10 @@ static int ramfs_read(struct file* file, void* buf, size_t size)
         return 0;
     }
 
-    serial_print("size:%d\n",f->size);
-    serial_print("data at 0x%x\n", f->data);
-    serial_print("buffer at 0x%x\n",  buf);
-    serial_print("offset: %d\n",file->offset);
-
     size_t remaining = f->size - file->offset;
     
     if (size > remaining)
         size = remaining;
-
 
     memcpy(buf, (char*)f->data + file->offset, size);
 

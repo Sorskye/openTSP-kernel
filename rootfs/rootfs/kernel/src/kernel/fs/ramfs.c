@@ -1,18 +1,20 @@
 #include "ramfs.h"
-#include "memory.h"
+#include "ufs.h"
+#include "vfs.h"
+#include "vmm.h"
 #include "string.h"
 #include "types.h"
 #include "serial.h"
-#include "ramfs_image.h"
+#include "fsimg.h"
+#include "debug.h"
 
-#define RAMFS_MAX_ENTRIES 32
-#define RAMFS_FILE_CAPACITY 4096
 
 static struct inode* ramfs_lookup(struct inode* dir, const char* name);
 static int ramfs_create(struct inode* dir, const char* name);
 
 static int ramfs_read(struct file* file, void* buf, size_t size);
 static int ramfs_write(struct file* file, const void* buf, size_t size);
+static int ramfs_lseek(struct file* file, long offset, int whence);
 int ramfs_readdir(struct inode* dir, struct dirent* out, int index);
 int ramfs_mkdir(struct inode* dir, const char* name);
 
@@ -28,35 +30,17 @@ static struct inode_ops ramfs_inode_ops = {
 static struct file_ops ramfs_file_ops = {
     .read = ramfs_read,
     .write = ramfs_write,
+    .lseek = ramfs_lseek,
     .open = NULL,
     .close = NULL
 };
 
-typedef struct {
-    char name[32];
-    struct inode* inode;
-} ramfs_entry;
-
-typedef struct {
-    ramfs_entry entries[RAMFS_MAX_ENTRIES];
-    int count;
-} ramfs_dir;
-
-typedef struct {
-    uint8_t* data;
-    size_t size;
-    size_t capacity;
-} ramfs_file;
 
 
-static struct inode* ramfs_alloc_inode(inode_type_t type)
+static struct inode* alloc_inode(inode_type_t type)
 {
-    struct inode* inode = kzalloc(sizeof(struct inode));
-    
-    if (!inode)
-        return NULL;
+    struct inode* inode = vfs_creat_inode( type);
 
-    inode->type = type;
     inode->inode_ops = &ramfs_inode_ops;
     inode->file_ops = &ramfs_file_ops;
     inode->ref_count = 1;
@@ -64,74 +48,73 @@ static struct inode* ramfs_alloc_inode(inode_type_t type)
     return inode;
 }
 
-struct inode* ramfs_create_root(void* image_start, size_t image_size)
+
+struct inode* tmpfs_create_empty_root() {
+    struct inode* root = alloc_inode(INODE_DIR);
+    fsimg_dir* dir = kzalloc(sizeof(fsimg_dir));
+    root->data = dir;
+    return root;
+}
+
+
+struct inode* set_tmpfs_from_fsimg(void* image_start, size_t image_size)
 {   
 
-    ramfs_header_t* hdr = (ramfs_header_t*)image_start;
+    fsimg_header_t* hdr = (fsimg_header_t*)image_start;
 
     uint8_t* p = (uint8_t*)image_start;
  
 
-    serial_print("hdr->magic=0x%x, inode_count=%u, root_inode=%u\n",
-                hdr->magic, hdr->inode_count, hdr->root_inode);
-
-
-
-
-    struct inode* create_empty_root() {
-        struct inode* root = ramfs_alloc_inode(INODE_DIR);
-        ramfs_dir* dir = kzalloc(sizeof(ramfs_dir));
-        //memset(dir, 0, sizeof(ramfs_dir));
-        root->data = dir;
-        return root;
-    }
-
     if (!image_start || image_size == 0) {
         // Create empty root
-        return create_empty_root();
+        serial_print("[TMPFS] (ERROR) empty root: TMPFS image null start(0x%x) size(%d)\n",p, image_size);
+        return tmpfs_create_empty_root();
     }
 
     // Load from image
-    //ramfs_header_t* hdr = (ramfs_header_t*)image_start;
-    if (hdr->magic != RAMFS_MAGIC) {
-        serial_print("inode count: %d\n", hdr->inode_count);
-        serial_print("Invalid RAMFS magic: 0x%x\n", hdr->magic);
-        return create_empty_root();
+    if (hdr->magic != FSIMG_MAGIC) {
+        serial_print("[TMPFS] inode count: %d\n", hdr->inode_count);
+        serial_print("[TMPFS] Invalid TMPFS magic: 0x%x\n", hdr->magic);
+        return tmpfs_create_empty_root();
     }
 
     if (hdr->inode_count == 0) {
-        serial_print("RAMFS has no inodes\n");
-        return create_empty_root();
+        serial_print("[TMPFS] (ERROR) TMPFS has no inodes\n");
+        return tmpfs_create_empty_root();
     }
 
-    ramfs_disk_inode_t* disk_inodes = (ramfs_disk_inode_t*)(image_start + sizeof(ramfs_header_t));
-    uint8_t* data_section = (uint8_t*)(disk_inodes + hdr->inode_count);
+
+    fsimg_inode_t* fsimg_inodes = (fsimg_inode_t*)(image_start + sizeof(fsimg_header_t));
+    uint8_t* data_section = (uint8_t*)(fsimg_inodes + hdr->inode_count);
 
     // Allocate array of inodes
     struct inode** inodes = kzalloc(hdr->inode_count * sizeof(struct inode*));
     
     if (!inodes) {
-        serial_print("Failed to allocate inode array\n");
-        return create_empty_root();
+        serial_print("[TMPFS] (ERROR) Failed to allocate inode array\n");
+        return tmpfs_create_empty_root();
     }
 
     // Create in-memory inodes
     for (uint32_t i = 0; i < hdr->inode_count; i++) {
-        ramfs_disk_inode_t* disk = &disk_inodes[i];
-        inode_type_t type = (disk->type == RAMFS_INODE_DIR) ? INODE_DIR : INODE_FILE;
-        struct inode* inode = ramfs_alloc_inode(type);
+        fsimg_inode_t* fsimg_ino = &fsimg_inodes[i];
+        inode_type_t type = (fsimg_ino->type == FSIMG_INODE_DIR) ? INODE_DIR : INODE_FILE;
+        struct inode* inode = alloc_inode(type);
         if (!inode) {
-            serial_print("Failed to allocate inode %d\n", i);
+            serial_print("[TMPFS] (ERROR) Failed to allocate inode %d\n", i);
             // TODO: cleanup
-            return create_empty_root();
+            return tmpfs_create_empty_root();
         }
+
         inodes[i] = inode;
     }
 
+    
+
     // Set parents
     for (uint32_t i = 0; i < hdr->inode_count; i++) {
-        if (disk_inodes[i].parent != UINT32_MAX) {
-            inodes[i]->parent = inodes[disk_inodes[i].parent];
+        if (fsimg_inodes[i].parent != UINT32_MAX) {
+            inodes[i]->parent = inodes[fsimg_inodes[i].parent];
         } else {
             inodes[i]->parent = NULL;
         }
@@ -139,32 +122,31 @@ struct inode* ramfs_create_root(void* image_start, size_t image_size)
 
     // Set up data for each inode
     for (uint32_t i = 0; i < hdr->inode_count; i++) {
-        ramfs_disk_inode_t* disk = &disk_inodes[i];
-        if (disk->type == RAMFS_INODE_DIR) {
-            ramfs_dir* dir = kzalloc(sizeof(ramfs_dir));
+        fsimg_inode_t* fsimg_ino = &fsimg_inodes[i];
+            if (fsimg_ino->type == FSIMG_INODE_DIR) {
+            fsimg_dir* dir = kzalloc(sizeof(fsimg_dir));
             if (!dir) {
-                serial_print("Failed to allocate dir for inode %d\n", i);
-                return create_empty_root();
+                serial_print("[TMPFS] (ERROR) Failed to allocate dir for inode %d\n", i);
+                return tmpfs_create_empty_root();
             }
-           // memset(dir, 0, sizeof(ramfs_dir));
 
             // Add children
-            uint32_t first = disk->first_child;
-            uint32_t count = disk->child_count;
+            uint32_t first = fsimg_ino->first_child;
+            uint32_t count = fsimg_ino->child_count;
             dir->count = count;
 
             for (uint32_t j = 0; j < count; j++) {
                 uint32_t child_idx = first + j;
                 if (child_idx >= hdr->inode_count) {
-                    serial_print("Invalid child index %d for inode %d\n", child_idx, i);
-                    return create_empty_root();
+                    serial_print("[TMPFS] (ERROR) Invalid child index %d for inode %d\n", child_idx, i);
+                    return tmpfs_create_empty_root();
                 }
-                strcpy(dir->entries[j].name, disk_inodes[child_idx].name);
+                strcpy(dir->entries[j].name, fsimg_inodes[child_idx].name);
                 dir->entries[j].inode = inodes[child_idx];
             }
 
             // Add . and ..
-            if (dir->count < RAMFS_MAX_ENTRIES - 2) {
+            if (dir->count < FSIMG_MAX_ENTRIES - 2) {
                 strcpy(dir->entries[dir->count].name, ".");
                 dir->entries[dir->count].inode = inodes[i];
                 dir->count++;
@@ -177,20 +159,22 @@ struct inode* ramfs_create_root(void* image_start, size_t image_size)
             inodes[i]->data = dir;
         } else {
             // File
-            ramfs_file* file = kzalloc(sizeof(ramfs_file));
+            fsimg_file* file = kzalloc(sizeof(fsimg_file));
             if (!file) {
-                serial_print("Failed to allocate file for inode %d\n", i);
-                return create_empty_root();
+                serial_print("[TMPFS] (ERROR) Failed to allocate file for inode %d\n", i);
+                return tmpfs_create_empty_root();
             }
-            file->data = data_section + disk->data_offset;
-            file->size = disk->size;
-            file->capacity = disk->size;  // Read-only
+            file->data = data_section + fsimg_ino->data_offset;
+            file->capacity = fsimg_ino->size;
+            file->size = fsimg_ino->size;
             inodes[i]->data = file;
-            inodes[i]->size = disk->size;
+            inodes[i]->size = fsimg_ino->size;
+           
         }
+        
     }
 
-  //  kfree(inodes);  // WHAT THE FUCK 
+    serial_print("[TMPFS] successfully setup TMPFS. inodes(%d)\n", hdr->inode_count);
     return inodes[hdr->root_inode];
 }
 
@@ -201,7 +185,7 @@ struct inode* ramfs_lookup(struct inode* dir, const char* name)
     if (dir->type != INODE_DIR)
         return NULL;
 
-    ramfs_dir* d = dir->data;
+    fsimg_dir* d = dir->data;
 
     if(strcmp(name, ".") == 0){
         return dir;
@@ -225,18 +209,17 @@ struct inode* ramfs_lookup(struct inode* dir, const char* name)
 
 static int ramfs_create(struct inode* dir, const char* name)
 {
-    serial_print("ramfs  create");
-    ramfs_dir* d = dir->data;
+    fsimg_dir* d = dir->data;
 
-    if (d->count >= RAMFS_MAX_ENTRIES)
+    if (d->count >= FSIMG_MAX_ENTRIES)
         return -1;
 
-    struct inode* inode = ramfs_alloc_inode(INODE_FILE);
+    struct inode* inode = alloc_inode(INODE_FILE);
 
-    ramfs_file* f = kzalloc(sizeof(ramfs_file));
-    f->data = kzalloc(RAMFS_FILE_CAPACITY);
+    fsimg_file* f = kzalloc(sizeof(fsimg_file));
+    f->data = kzalloc(FSIMG_FILE_CAPACITY);
     f->size = 0;
-    f->capacity = RAMFS_FILE_CAPACITY;
+    f->capacity = FSIMG_FILE_CAPACITY;
 
     inode->data = f;
     inode->size = 0;
@@ -255,7 +238,7 @@ static int ramfs_create(struct inode* dir, const char* name)
 
 int ramfs_mkdir(struct inode* dir, const char* name)
 {
-    ramfs_dir* d = dir->data;
+    fsimg_dir* d = dir->data;
 
 
     if (d->count >= 64)
@@ -273,8 +256,8 @@ int ramfs_mkdir(struct inode* dir, const char* name)
     new_inode->inode_ops = &ramfs_inode_ops;
     new_inode->parent = dir;
 
-    ramfs_dir* new_data = kzalloc(sizeof(ramfs_dir));
-  //  memset(new_data, 0, sizeof(ramfs_dir));
+    fsimg_dir* new_data = kzalloc(sizeof(fsimg_dir));
+  //  memset(new_data, 0, sizeof(fsimg_dir));
     new_inode->data = new_data;
 
 
@@ -296,24 +279,31 @@ int ramfs_mkdir(struct inode* dir, const char* name)
 
 static int ramfs_read(struct file* file, void* buf, size_t size)
 {
-    ramfs_file* f = file->private_data;
 
-    if (file->offset >= f->size)
-        
+    if(!buf){
+        serial_print("[!!!] ramfs_read: invalid buffer\n");
         return 0;
+    }
+    
+    fsimg_file* f = file->private_data;
+
+    if (file->offset >= f->size) {
+        serial_print("[!!!] ramfs_read: file offset greater than size (o: %d s: %d)\n",file->offset, f->size);
+        return 0;
+    }
 
     size_t remaining = f->size - file->offset;
-
+    
     if (size > remaining)
         size = remaining;
 
     memcpy(buf, (char*)f->data + file->offset, size);
 
-    return size;
+    return (int)size;
 }
 static int ramfs_write(struct file* file, const void* buf, size_t size)
 {
-    ramfs_file* f = file->private_data;
+    fsimg_file* f = file->private_data;
 
     if (file->offset + size > f->capacity)
         size = f->capacity - file->offset;
@@ -329,9 +319,53 @@ static int ramfs_write(struct file* file, const void* buf, size_t size)
     return size;
 }
 
+static int ramfs_lseek(struct file* file, long offset, int whence){
+    
+    #define SEEK_SET 0
+    #define SEEK_CUR 1
+    #define SEEK_END 2
+
+    #define LSEEK_OK        0
+    #define LSEEK_EINVAL   -1
+    #define LSEEK_EBADF    -2
+    #define LSEEK_EOVERFLOW -3
+    
+    long new_offset;
+
+    if (file == (file_t *)0)
+        return LSEEK_EBADF;
+
+    switch (whence) {
+        case SEEK_SET:
+            new_offset = offset;
+            break;
+
+        case SEEK_CUR:
+            new_offset = (long)file->offset + offset;
+            break;
+
+        case SEEK_END:
+            if (file->inode == (struct inode *)0)
+                return LSEEK_EINVAL;
+
+            new_offset = (long)file->inode->size + offset;
+            break;
+
+        default:
+            return LSEEK_EINVAL;
+    }
+
+    if (new_offset < 0)
+        return LSEEK_EINVAL;
+
+    file->offset = (size_t)new_offset;
+
+    return (size_t)new_offset;
+}
+
 int ramfs_readdir(struct inode* dir, struct dirent* out, int index)
 {
-    ramfs_dir* d = dir->data;
+    fsimg_dir* d = dir->data;
 
     if (index >= d->count)
         return -1;

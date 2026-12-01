@@ -99,6 +99,35 @@ void sti(){
     __asm__ __volatile__("sti");
 }
 
+static void terminate_user_on_page_fault(cpu_regs_with_int_code_t *regs,uint32_t address,const char *reason){
+    if (!current_process || !current_task || current_task->mode != TASK_USER ||
+        !current_process->vm_env || current_process->vm_env->priv != USER)
+        KeBugCheck(10, "PAGE_FAULT_WITHOUT_USER_PROCESS", regs);
+
+    serial_print("USER #PF: %s addr=0x%x eip=0x%x err=0x%x pid=%d tid=%d\n",
+        reason, address, regs->eip, regs->errCode, current_process->pid,
+        current_task->tid);
+    if (inSyscall >= 0)
+        inSyscall = -1;
+
+    process_exit_signaled(current_process, 11);
+    trigger_schedule();
+    KeBugCheck(10, "FAULTING_USER_TASK_RESUMED", regs);
+}
+
+static void log_page_fault(cpu_regs_with_int_code_t *regs, uint32_t address)
+{
+    uint32_t error = regs->errCode;
+    serial_print("#PF addr=0x%x eip=0x%x err=0x%x (%s,%s,%s%s%s)\n",
+        address, regs->eip, error,
+        (error & 1U) ? "protection" : "not-present",
+        (error & 2U) ? "write" : "read",
+        (error & 4U) ? "user" : "supervisor",
+        (error & 8U) ? ",reserved-bit" : "",
+        (error & 16U) ? ",instruction-fetch" : "");
+}
+
+
 void send_eoi(uint8_t irq)
 {
 	if(irq >= 8)
@@ -125,7 +154,7 @@ void Exception_Handler(cpu_regs_with_int_code_t *regs) // 0-31 CPU isr
         }else{
             serial_print("USER DIVIDE BY ZERO\n");
             speaker_error();
-            process_exit(current_process);
+            process_exit_signaled(current_process, 8);
             trigger_schedule();
         }
         break;
@@ -135,7 +164,7 @@ void Exception_Handler(cpu_regs_with_int_code_t *regs) // 0-31 CPU isr
         }else{
             serial_print("USER INVALID OPTCODE\n");
             speaker_error();
-            process_exit(current_process);
+            process_exit_signaled(current_process, 4);
             trigger_schedule();
         }
         break;
@@ -146,66 +175,50 @@ void Exception_Handler(cpu_regs_with_int_code_t *regs) // 0-31 CPU isr
         }else{
             speaker_error();
             serial_print("USER_GPF eip=0x%x err=0x%x\n", regs->eip, regs->errCode);
-            process_exit(current_process);
+            process_exit_signaled(current_process, 11);
             trigger_schedule();
         }
         break;
     case 14:
-        if(asSupervisor && !asSyscall){
-            // kernel page fault
-            uint32_t virtAddress;
-            asm volatile("mov %%cr2, %0" : "=r"(virtAddress));
-            if (virtAddress < supervisor_vm_start){
-                KeBugCheck(0,"SUPERVISOR_PAGE_FAULT_IN_USER_REGION",regs);
+        debug_register_page_fault();
+    {
+        uint32_t address;
+        __asm__ volatile("mov %%cr2, %0" : "=r"(address));
+        log_page_fault(regs, address);
+
+        if (regs->errCode & 8U)
+            KeBugCheck(10, "PAGE_TABLE_RESERVED_BIT_FAULT", regs);
+
+        if (!asSupervisor) {
+            if (!(regs->errCode & 4U))
+                KeBugCheck(10, "PAGE_FAULT_PRIVILEGE_MISMATCH", regs);
+            if (address >= supervisor_vm_start)
+                terminate_user_on_page_fault(regs, address,"access to supervisor address");
+            if (regs->errCode & 16U)
+                terminate_user_on_page_fault(regs, address,"instruction fetch from uncommitted memory");
+            if (regs->errCode & 1U)
+                terminate_user_on_page_fault(regs, address,"protection violation");
+
+            if (current_process && current_process->vm_env && assignMissingPage(address, current_process->vm_env) == 0)
                 break;
-            }
-            serial_print("SPV #PF: 0x%x task: %d\n", virtAddress, current_task->tid);
-            int attmpt = assignMissingPage(virtAddress, 0);
-            if(attmpt == -1){
-                KeBugCheck(10,0,regs);
-            }
-            serial_print("fixed SPV page fault\n");
-            break;
-        }else if(asSupervisor && asSyscall){
-            // kernel page fault in syscall context
-            KeBugCheck(10,0,regs);
-        }else{
-            // user page fault
-            uint32_t virtAddress;
-            asm volatile("mov %%cr2, %0" : "=r"(virtAddress));
 
-            // user in sprv area
-            if(virtAddress >= supervisor_vm_start){
-                serial_print("USER ACCESS VIOLATION : PROC TERMINATED\n");
-                speaker_error();
-                process_exit(current_process);
-                trigger_schedule();
-            }
-
-            if (regs->errCode & 1U) {
-                serial_print("USER PROTECTION FAULT: addr=0x%x eip=0x%x err=0x%x\n",
-                    virtAddress, regs->eip, regs->errCode);
-                process_exit(current_process);
-                trigger_schedule();
-            }
-
-            // userspace
-
-            vm_env_t* user_vm_env = current_process->vm_env;
-            int attmpt = assignMissingPage(virtAddress, user_vm_env);
-
-            if (attmpt == -1){
-                serial_print("UNFIXABLE USER PF : PROC TERMINATED\n");
-                speaker_error();
-                process_exit(current_process);
-                trigger_schedule();
-            }
-
-            break;
-
-            // try to alloc page 
+            terminate_user_on_page_fault(regs, address,
+                "address is outside the committed heap");
         }
+
+        if (asSyscall && current_task && current_task->mode == TASK_USER &&
+            current_process && current_process->vm_env &&
+            current_process->vm_env->priv == USER) {
+            if (!(regs->errCode & (1U | 16U)) && address < supervisor_vm_start && assignMissingPage(address, current_process->vm_env) == 0)
+                break;
+
+            terminate_user_on_page_fault(regs, address,
+                "fault while servicing syscall");
+        }
+
+        KeBugCheck(10, "KERNEL_PAGE_FAULT", regs);
         break;
+    }
     default:
         KeBugCheck(1, 0, regs);
         break;
@@ -215,7 +228,7 @@ void Exception_Handler(cpu_regs_with_int_code_t *regs) // 0-31 CPU isr
 
 void syscall_handler(cpu_regs_syscall* regs){
     if(regs->eax != 1){
-        serial_print("SYS: %d\n",regs->eax);
+       // serial_print("SYS: %d\n",regs->eax);
     }
 
     uint32_t syscall = regs->eax;
@@ -225,7 +238,6 @@ void syscall_handler(cpu_regs_syscall* regs){
     if (result != 0)
         regs->eax = (uint32_t)result;
     inSyscall = -1;
-    send_eoi(regs->errCode);
 }
 
 

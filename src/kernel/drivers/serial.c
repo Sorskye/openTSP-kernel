@@ -207,7 +207,7 @@ struct inode* create_serial_inode(){
     inode->file_ops = &serial_file_ops;
     serial_count++;
 
-    serial_print("new serial: %s\n",dirprefix);
+    serial_print("[SERIAL] new serial device: %s\n",dirprefix);
     return inode;
 }
 

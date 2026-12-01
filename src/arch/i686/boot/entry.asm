@@ -1,31 +1,29 @@
 section .multiboot
-align 4
+align 8
 
+MULTIBOOT2_HEADER_MAGIC equ 0xE85250D6
+MULTIBOOT2_HEADER_ARCH  equ 0
+KERNEL_PDE_INDEX        equ (0xC0000000 >> 22)
 
-; --- Constants ---
-MULTIBOOT_MAGIC     equ 0x1BADB002
-MULTIBOOT_FLAGS     equ (1 << 0) | (1 << 1) | (1 << 2)
-MULTIBOOT_CHECKSUM  equ -(MULTIBOOT_MAGIC + MULTIBOOT_FLAGS)
-KERNEL_PDE_INDEX equ (0xC0000000 >> 22)
+multiboot2_header_start:
+    dd MULTIBOOT2_HEADER_MAGIC
+    dd MULTIBOOT2_HEADER_ARCH
+    dd multiboot2_header_end - multiboot2_header_start
+    dd -(MULTIBOOT2_HEADER_MAGIC + MULTIBOOT2_HEADER_ARCH + (multiboot2_header_end - multiboot2_header_start))
 
-%ifndef FB_WIDTH
-%define FB_WIDTH 1920
-%endif
-%ifndef FB_HEIGHT
-%define FB_HEIGHT 1080
-%endif
-%ifndef FB_DEPTH
-%define FB_DEPTH 32
-%endif
+    ; Leave the mode unconstrained so GRUB's configuration selects it.
+    dw 5
+    dw 0
+    dd 20
+    dd 0
+    dd 0
+    dd 0
 
-; header
-dd MULTIBOOT_MAGIC
-dd MULTIBOOT_FLAGS
-dd MULTIBOOT_CHECKSUM
-dd 0
-dd FB_WIDTH
-dd FB_HEIGHT
-dd FB_DEPTH
+align 8
+    dw 0
+    dw 0
+    dd 8
+multiboot2_header_end:
 
 section .boot.text
 align 4
@@ -87,7 +85,7 @@ _start:
     ; Set temporary stack
     mov esp, stack_top
 
-    ; Save multiboot registers before clobbering
+    ; Save Multiboot 2 registers before clobbering
     mov [mb_magic], eax
     mov [mb_info], ebx
 
@@ -219,7 +217,7 @@ _start:
     mov al, ')'
     out dx, al
 
-    ; Restore multiboot args and call C
+    ; Restore Multiboot 2 arguments and call C
     push dword [mb_info]
     push dword [mb_magic]
     

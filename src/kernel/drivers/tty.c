@@ -104,13 +104,6 @@ int ttyfile_write(struct file* file, const void* buf, size_t size){
 
 
 
-
-
-
-
-
-
-
 char tty_read(tty_t* tty)
 {   
     while (tty->input_head == tty->input_tail)
@@ -242,17 +235,13 @@ tty_t* create_tty() {
         tty->tty_inode = inode;
         create_input_sink(&tty->input_sink, tty_handle_key_event, NULL);
 
-        serial_print("tty created (%d) inode at 0x%x inode file ops at 0x%x\n",tty_count, tty->tty_inode, tty->tty_inode->file_ops);
+        serial_print("[TTY] tty created (%d) inode at 0x%x inode file ops at 0x%x\n",tty_count, tty->tty_inode, tty->tty_inode->file_ops);
 
         tty_count++;
         return tty;
     }
     return NULL;
 }
-
-
-
-
 
 
 void tty_handle_key_event(struct input_sink *self, struct key_event *ev) {
@@ -262,7 +251,7 @@ void tty_handle_key_event(struct input_sink *self, struct key_event *ev) {
         struct kbd_state state;
         get_kbd_state(&state);
     
-        char c = keycode_to_char(ev->code, state);
+        char c = (char)ev->text;
         if(c==0){return;}
 
         int next_head = (tty->raw_input_head + 1) %TTY_INPUT_BUFF_SIZE;

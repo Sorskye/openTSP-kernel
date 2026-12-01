@@ -4,5 +4,6 @@
 #include_next <unistd.h>
 
 void yield(void);
+int getdents(int fd, void *buffer, size_t size);
 
 #endif

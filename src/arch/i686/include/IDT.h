@@ -25,6 +25,8 @@ typedef struct cpu_regs_with_int_code {
     uint32_t eip, cs, eflags;
 } cpu_regs_with_int_code_t;
 
+/* Shared syscall/timer frame: saved segments, pusha registers, vector/error,
+   then the CPU iret frame (useresp/ss are present only for ring transitions). */
 typedef struct cpu_regs_syscall {
     uint32_t gs, fs, es, ds;
     uint32_t edi, esi, ebp, esp_dummy, ebx, edx, ecx, eax;

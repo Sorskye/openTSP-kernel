@@ -1,12 +1,16 @@
 #include "types.h"
 #include "IDT.h"
 #include "GDT.h"
-#include "kerror.h"
+#include "debug.h"
 #include "io.h"
 #include "stdio.h"
 #include "task.h"
 #include "ps2_key.h"
 #include "ps2_mouse.h"
+#include "ufs.h"
+#include "syscall.h"
+#include "task.h"
+#include "lpcspeak.h"
 
 #include "serial.h"
 
@@ -45,6 +49,12 @@ extern void isr29();
 extern void isr30();
 extern void isr31();
 
+// syscall
+extern void isr128();
+
+// thread exit
+extern void isr129();
+
 extern void irq0();
 extern void irq1();
 extern void irq2();
@@ -65,16 +75,17 @@ extern void irq15();
 extern void irq60();
 extern void irq69();
 
-extern void loadIDT(IDT_POINTER *IDTPtr);
+
 
 int task_schedule_pending = 0;
 
-IDT_POINTER IDTPtr;
-IDT_ENTRY IDT[256];
+idt_pointer IDT_pointer;
+idt_entry IDT[256];
 void *IrqHandlers[256] = {0};
 
 
- volatile int in_interrupt = 0;
+volatile int in_interrupt = 0;
+volatile int inSyscall = -1;
 const char *current_irq_name = NULL;
 
 #define INTERRUPT_GATE 0x8E
@@ -88,6 +99,35 @@ void sti(){
     __asm__ __volatile__("sti");
 }
 
+static void terminate_user_on_page_fault(cpu_regs_with_int_code_t *regs,uint32_t address,const char *reason){
+    if (!current_process || !current_task || current_task->mode != TASK_USER ||
+        !current_process->vm_env || current_process->vm_env->priv != USER)
+        KeBugCheck(10, "PAGE_FAULT_WITHOUT_USER_PROCESS", regs);
+
+    serial_print("USER #PF: %s addr=0x%x eip=0x%x err=0x%x pid=%d tid=%d\n",
+        reason, address, regs->eip, regs->errCode, current_process->pid,
+        current_task->tid);
+    if (inSyscall >= 0)
+        inSyscall = -1;
+
+    process_exit_signaled(current_process, 11);
+    trigger_schedule();
+    KeBugCheck(10, "FAULTING_USER_TASK_RESUMED", regs);
+}
+
+static void log_page_fault(cpu_regs_with_int_code_t *regs, uint32_t address)
+{
+    uint32_t error = regs->errCode;
+    serial_print("#PF addr=0x%x eip=0x%x err=0x%x (%s,%s,%s%s%s)\n",
+        address, regs->eip, error,
+        (error & 1U) ? "protection" : "not-present",
+        (error & 2U) ? "write" : "read",
+        (error & 4U) ? "user" : "supervisor",
+        (error & 8U) ? ",reserved-bit" : "",
+        (error & 16U) ? ",instruction-fetch" : "");
+}
+
+
 void send_eoi(uint8_t irq)
 {
 	if(irq >= 8)
@@ -98,20 +138,110 @@ void send_eoi(uint8_t irq)
 }
 
 
-void Exception_Handler(panic_registers *regs) // 0-31 CPU isr
-{
+void Exception_Handler(cpu_regs_with_int_code_t *regs) // 0-31 CPU isr
+{   
+    uint8_t ring = regs->cs & 0x3;
+    bool asSupervisor = (ring == 0);
+    bool asSyscall = (inSyscall > -1);
+
+
     switch (regs->intNum)
     {
-        
+    case 0:
+        // divide by 0
+        if(asSupervisor){
+            KeBugCheck(7,0,regs); // division by zero
+        }else{
+            serial_print("USER DIVIDE BY ZERO\n");
+            speaker_error();
+            process_exit_signaled(current_process, 8);
+            trigger_schedule();
+        }
+        break;
+    case 6:
+        if(asSupervisor){
+            KeBugCheck(9,0,regs); // invalid optcode
+        }else{
+            serial_print("USER INVALID OPTCODE\n");
+            speaker_error();
+            process_exit_signaled(current_process, 4);
+            trigger_schedule();
+        }
+        break;
+    case 13:
+        // gpf
+        if(asSupervisor){
+            KeBugCheck(8,0,regs); // gpf
+        }else{
+            speaker_error();
+            serial_print("USER_GPF eip=0x%x err=0x%x\n", regs->eip, regs->errCode);
+            process_exit_signaled(current_process, 11);
+            trigger_schedule();
+        }
+        break;
+    case 14:
+        debug_register_page_fault();
+    {
+        uint32_t address;
+        __asm__ volatile("mov %%cr2, %0" : "=r"(address));
+        log_page_fault(regs, address);
+
+        if (regs->errCode & 8U)
+            KeBugCheck(10, "PAGE_TABLE_RESERVED_BIT_FAULT", regs);
+
+        if (!asSupervisor) {
+            if (!(regs->errCode & 4U))
+                KeBugCheck(10, "PAGE_FAULT_PRIVILEGE_MISMATCH", regs);
+            if (address >= supervisor_vm_start)
+                terminate_user_on_page_fault(regs, address,"access to supervisor address");
+            if (regs->errCode & 16U)
+                terminate_user_on_page_fault(regs, address,"instruction fetch from uncommitted memory");
+            if (regs->errCode & 1U)
+                terminate_user_on_page_fault(regs, address,"protection violation");
+
+            if (current_process && current_process->vm_env && assignMissingPage(address, current_process->vm_env) == 0)
+                break;
+
+            terminate_user_on_page_fault(regs, address,
+                "address is outside the committed heap");
+        }
+
+        if (asSyscall && current_task && current_task->mode == TASK_USER &&
+            current_process && current_process->vm_env &&
+            current_process->vm_env->priv == USER) {
+            if (!(regs->errCode & (1U | 16U)) && address < supervisor_vm_start && assignMissingPage(address, current_process->vm_env) == 0)
+                break;
+
+            terminate_user_on_page_fault(regs, address,
+                "fault while servicing syscall");
+        }
+
+        KeBugCheck(10, "KERNEL_PAGE_FAULT", regs);
+        break;
+    }
     default:
-        panic("EXCEPTION",regs);
+        KeBugCheck(1, 0, regs);
         break;
     }
     
 }
 
+void syscall_handler(cpu_regs_syscall* regs){
+    if(regs->eax != 1){
+       // serial_print("SYS: %d\n",regs->eax);
+    }
 
-void IRQ_common_Handler(panic_registers *regs) {
+    uint32_t syscall = regs->eax;
+    inSyscall = (int)syscall;
+
+    int result = dispatchSyscall(syscall, &regs->eax, regs->ebx, regs->ecx, regs->edx, regs->esi, regs->edi, regs->ebp);
+    if (result != 0)
+        regs->eax = (uint32_t)result;
+    inSyscall = -1;
+}
+
+
+void IRQ_common_Handler(cpu_regs_with_int_code_t *regs) {
     switch (regs->errCode)
     {
     case 0:
@@ -136,17 +266,23 @@ void IRQ_common_Handler(panic_registers *regs) {
 void IDT_SET(uint8_t number, uint32_t handler, uint8_t type)
 {
     IDT[number].offset_1 = handler & 0xFFFF;
-    IDT[number].selector = 0x08;
+    IDT[number].selector = KERNEL_CODE_SELECTOR;
     IDT[number].zero = 0;
     IDT[number].type = type;
     IDT[number].offset_2 = (handler >> 16) & 0xFFFF;
 }
 
-bool IDT_install(){
-    IDTPtr.limit = sizeof(IDT_ENTRY) * 256 - 1;
-    IDTPtr.base = (uint32_t)&IDT;
+void offsetIDTBase(uint32_t offset){
+    IDT_pointer.base = (uint32_t)&IDT + offset;
+    loadIDT(&IDT_pointer);
+    return;
+}
 
-    loadIDT(&IDTPtr);
+bool IDT_install(){
+    IDT_pointer.limit = sizeof(idt_entry) * 256 - 1;
+    IDT_pointer.base = (uint32_t)&IDT;
+
+    loadIDT(&IDT_pointer);
 
     IDT_SET_GATE(0, isr0);
     IDT_SET_GATE(1, isr1);
@@ -193,7 +329,7 @@ bool IDT_install(){
     outb(0x21, 0x0);
     outb(0xA1, 0x0);
 
-    IDT_SET_GATE(32, irq0);
+    IDT_SET(32, (uint32_t)irq0, 0xEE);
     IDT_SET_GATE(33, irq1);
     IDT_SET_GATE(34, irq2);
     IDT_SET_GATE(35, irq3);
@@ -212,6 +348,12 @@ bool IDT_install(){
 
     IDT_SET_GATE(60, irq60);
     IDT_SET_GATE(69, irq69);
+
+    // syscall gate, callable from ring 3
+    IDT_SET(0x80, (uint32_t)isr128, 0xEE);
+
+    // thread exit gate
+    IDT_SET(0x81, (uint32_t)isr129, 0xEF);
     
     asm volatile ("sti");
     return true;

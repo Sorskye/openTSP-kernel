@@ -18,6 +18,8 @@
 #include "vfs.h"
 #include "ramfs.h"
 
+#include "assert.h"
+
 #include "task.h"
 #include "tty.h"
 #include "compositor.h"
@@ -32,8 +34,8 @@
 
 #define KERNEL_VER_REL 0
 #define KERNEL_VER_MAJ 1
-#define KERNEL_VER_MIN 4
-#define KERNEL_VER_CODENAME "HEXA"
+#define KERNEL_VER_MIN 5
+#define KERNEL_VER_CODENAME "fifteen"
 // drivers
 #include "vga-textmode.h"
 #include "pit.h"
@@ -49,29 +51,37 @@ void no_sse(){
 }
 
 void kernel_bootstrap(uint32_t magic, struct multiboot_info* mbinfo){
-    __asm__ __volatile("cli");
+   // ASSERT(interrupts_disabled());
 
-    serial_print("bootstrap procedure\n");
-    serial_print("multiboot magic: 0x%x\n", magic);
+    serial_print("\n\n[BS] bootstrap procedure\n");
 
-    if (magic != 0x2BADB002){
-        KeBugCheck(0, "MULTIBOOT_MAGIC_INVALID" ,0);
+    uintptr_t info_addr = (uintptr_t)mbinfo;
+    if (magic != MULTIBOOT2_BOOTLOADER_MAGIC) {
+        KeBugCheck(0, "MULTIBOOT2_MAGIC_INVALID", 0);
+    }
+    if (!mbinfo || info_addr >= 0x04000000 ||
+        mbinfo->total_size < sizeof(*mbinfo) + sizeof(struct multiboot_tag) ||
+        mbinfo->total_size > 0x04000000 - info_addr) {
+        KeBugCheck(0, "MULTIBOOT2_INFO_INVALID_OR_UNMAPPED", 0);
     }
 
     MBmagic = magic;
     MBinfo = mbinfo;
 
-    const char* cmdline = (const char*) mbinfo->cmdline;
-    if (cmdline) {
-        serial_print("bootloader commands: '%s'.\n", cmdline);
+    struct multiboot_tag *cmdline =
+        multiboot_find_tag(mbinfo, MULTIBOOT_TAG_CMDLINE);
+    if (cmdline && cmdline->size > sizeof(*cmdline)) {
+        serial_print("bootloader commands: '%s'.\n",
+            (const char *)cmdline + sizeof(*cmdline));
     }
 
     // hardware timer frequency
-    pit_init(90);
+    pit_init(105);
 
     pmm_init(mbinfo);
-    serial_print("pmm initialized\n");
+    serial_print("[BS] PMM OK\n");
     vmm_init(mbinfo);
+    serial_print("[BS] VMM OK\n");
 
     // vmm switches to higher half (kernel_main)
 
@@ -79,95 +89,100 @@ void kernel_bootstrap(uint32_t magic, struct multiboot_info* mbinfo){
 
 
 void kernel_main() {
-    asm __volatile__("cli");
+   // ASSERT(interrupts_disabled());
 
-
-
-    serial_print("executing in higher half\n");
-
+    serial_print("[MAIN] executing in higher half\n");
 
     root_inode = tmpfs_create_empty_root();
+    ASSERT(root_inode);
 
+    ASSERT(MBinfo);
     framebuffer_init(MBinfo);
 
-    serial_print("MBinfo at: 0x%x\n", MBinfo);
 
-    multiboot_module_t* mods = (multiboot_module_t*) MBinfo->mods_addr;
-    if (MBinfo->mods_count > 0) { // original : 0
-        uint32_t mod_start = mods[0].mod_start;
-        uint32_t mod_end   = mods[0].mod_end;
+    serial_print("[MAIN] Parsing MB modules\n");
 
-        serial_print("=== MODULE DIAGNOSTIC ===\n");
-        serial_print("mod_start = 0x%x, mod_end = 0x%x\n", mod_start, mod_end);
-        serial_print("Module size: %u bytes\n", mod_end - mod_start);
+    uintptr_t info_end = (uintptr_t)MBinfo + MBinfo->total_size;
+    for (struct multiboot_tag *tag = (struct multiboot_tag *)((uintptr_t)MBinfo + sizeof(*MBinfo));
+            (uintptr_t)tag < info_end && tag->size >= sizeof(*tag) && tag->size <= info_end - (uintptr_t)tag;
+            tag = multiboot_next_tag(tag)) {
+        if (tag->type == MULTIBOOT_TAG_END)
+            break;
+        if (tag->type != MULTIBOOT_TAG_MODULE ||
+            tag->size < sizeof(struct multiboot_tag_module))
+            continue;
+
+        struct multiboot_tag_module *module = (struct multiboot_tag_module *)tag;
+        uint32_t mod_start = module->mod_start;
+        uint32_t mod_end = module->mod_end;
+
+        serial_print("[MAIN] module start: 0x%x, module end: 0x%x module size: %d\n", mod_start, mod_end, mod_end - mod_start);
         
-        
-        if (strcmp((char*)mods[0].string, "tmpfs") == 0){
-            serial_print("module: ramfs_module\n");
+        if (strcmp(module->string, "tmpfs") == 0){
+            serial_print("[MAIN] module recognized: TMPFS_MODULE\n");
             
-             
             // Debug the page table entries for specific module pages
 
             void* fs_start = (void*)mod_start;
             uint32_t fs_size = mod_end - mod_start;
 
-            serial_print("fs_start = 0x%x, fs_size = %d\n", fs_start, fs_size);
+            serial_print("[MAIN] TMPFS data: fs_start = 0x%x, fs_size = %d\n", fs_start, fs_size);
 
+            serial_print("[MAIN] creating root inode\n");
             root_inode = set_tmpfs_from_fsimg(fs_start, fs_size);
         } 
-
     }
+
+    serial_print("[MAIN] initializing VFS\n");
     
     // setup vfs
     vfs_init(root_inode);
-    serial_print("initializing debugger\n");
-    init_debug("/sys/fonts/default8x16.psf");
+
+    serial_print("[MAIN] initializing debugger\n");
+    init_debug("/sys/fonts/templeos-8x8-512.psf1");
+
+    serial_print("[MAIN] serial to video started\n");
 
     // syscall handlers
     regDefSyscallHandlers();
 
-    serial_print("initializing scheduler\n");
+    serial_print("[MAIN] initializing scheduler\n");
     init_scheduler();
-    
 
-    serial_print("enumerating PCI\n");
+    serial_print("[MAIN] enumerating PCI\n");
     pci_enumerate();
   
 
-    serial_print("=== init tty & input ===\n");
-    // input devices and sink's
-          tty_init();
-        // setup tty
-        tty_t* tty0 = create_tty();
-        set_active_tty(tty0);
-      
-        tty_t* active_tty = get_active_tty();
+    serial_print("[MAIN] initializing TTY\n");
+    tty_init();
+    tty_t* tty0 = create_tty();
 
-        set_active_sink(&active_tty->input_sink);
+    set_active_tty(tty0); // legacy
+    tty_t* active_tty = get_active_tty();
 
+    //set_active_sink(&active_tty->input_sink);
+
+    serial_print("[MAIN] initializing serial\n");
     init_serial();
    
     // should be inside driver
     // drivers should register themselves to the input sink
     // kernel should review drivers and register them to the input sink
     ps2keyboard_init();
-    mouse_init();
+    //mouse_init();
 
     // scheduler tasks
    
 
-    serial_print("starting critical tasks..\n");
+    serial_print("[MAIN] starting INIT\n");
     
-
-
     task_t* mcomp_task = create_ktask(compositor_main,NULL);
-
-    process_t* test_proc = create_process_from_elf("program.elf", "/bin/bash.elf", "/");
+    process_t* bash = create_process_from_elf("bash", "/bin/bash", "/");
     
-    if(test_proc == NULL){
+    if(bash == NULL){
        KeBugCheck(0,"no proc",0);
     }
-    serial_print("test_proc pid: %d\n", test_proc->pid);
+    serial_print("[MAIN] INIT PID: %d\n", bash->pid);
 
     
     
@@ -175,17 +190,16 @@ void kernel_main() {
    // active_tty->task_read_wait = console_app->main_task;
    // active_tty->task_backend_wait = compositor_app;
     
-    test_proc->main_task->tty = active_tty;
+    bash->main_task->tty = active_tty;
    
-   
-    serial_print("start scheduling\n");
+    serial_print("[MAIN] start scheduling\n");
 
     DEBUG_TO_VIDEO = false;
     
-    start_scheduling();
     
 
-
+    start_scheduling();
+    
     while (true)
     {
         KeHalt();

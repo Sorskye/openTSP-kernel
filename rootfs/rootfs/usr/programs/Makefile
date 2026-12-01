@@ -8,7 +8,7 @@ NEWLIB_HEADERS := $(NEWLIB_BUILD)/i686-elf/newlib/targ-include
 USER_BUILD := $(ROOT)/build/userspace
 
 CC := i686-elf-gcc
-PROGRAM ?= test.c
+PROGRAM ?= ls.c
 OUTPUT ?= $(basename $(notdir $(PROGRAM))).elf
 PROGRAM_OBJ := $(USER_BUILD)/$(basename $(notdir $(PROGRAM))).o
 CRT_OBJ := $(USER_BUILD)/crt0.o

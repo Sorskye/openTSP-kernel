@@ -1,7 +1,6 @@
 section .text
 global context_switch
 global user_task_enter
-global user_task_return
 global return_to_idle
 
 extern current_task
@@ -20,13 +19,6 @@ user_task_enter:
     mov fs, ax
     mov gs, ax
     iret                  ; pops EIP, CS, EFLAGS, ESP, SS → ring 3
-
-user_task_return:
-    mov eax, 60           ; SYS_EXIT
-    int 0x80
-.return_halt:
-    hlt
-    jmp .return_halt
 
 ; void context_switch(uint32_t **old_sp_ptr, uint32_t *new_sp)
 context_switch:

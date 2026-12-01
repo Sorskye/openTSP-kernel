@@ -7,6 +7,7 @@
 #include "vmm.h"
 
 #include "task.h"
+#include "IDT.h"
 
 
 
@@ -48,6 +49,11 @@ int syscall_read(int fd, void *buffer, size_t size)
     return syscall3(SYS_READ, (uint32_t)fd, (uint32_t)buffer, (uint32_t)size);
 }
 
+int syscall_getdents(int fd, void *buffer, size_t size)
+{
+    return syscall3(SYS_GETDENTS, (uint32_t)fd, (uint32_t)buffer, (uint32_t)size);
+}
+
 int syscall_close(int fd)
 {
     return syscall3(SYS_CLOSE, (uint32_t)fd, 0, 0);
@@ -65,6 +71,11 @@ void syscall_yield(void)
 {
     syscall0(SYS_YIELD);
     __asm__ volatile ("int $32" : : : "cc", "memory");
+}
+
+int syscall_fork(void)
+{
+    return syscall0(SYS_FORK);
 }
 
 
@@ -150,6 +161,21 @@ void regDefSyscallHandlers()
         return;
     }
 
+    // SYS_GETDENTS HANDLER
+    int handle_getdents(uint32_t syscall, uint32_t *returnaddr, uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3, uint32_t arg4, uint32_t arg5){
+        (void)syscall;
+        (void)arg3;
+        (void)arg4;
+        (void)arg5;
+        *returnaddr = (uint32_t)sys_getdents((int)arg0, (dirent_t *)(uintptr_t)arg1, arg2);
+        return 0;
+    }
+    syscall_handler_t *getdents_handler = alloc_syscall_handler(handle_getdents);
+    if(getdents_handler == NULL){
+        serial_print("getdents handler alloc is NULL\n");
+        return;
+    }
+
     // SYS_WRITE HANDLER
     int handle_write(uint32_t syscall, uint32_t *returnaddr, uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3, uint32_t arg4, uint32_t arg5){
         *returnaddr = sys_write((int)arg0, (const void *)(uintptr_t)arg1, arg2);
@@ -185,8 +211,15 @@ void regDefSyscallHandlers()
 
     // SYS_EXIT HANDLER
     int handle_exit(uint32_t syscall, uint32_t *returnaddr, uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3, uint32_t arg4, uint32_t arg5){
+        (void)syscall;
+        (void)arg1;
+        (void)arg2;
+        (void)arg3;
+        (void)arg4;
+        (void)arg5;
         if (current_task && current_process) {
-            process_exit(current_process);
+            inSyscall = -1;
+            process_exit_with_status(current_process, (int)arg0);
             trigger_schedule();
         }
         *returnaddr = 0;
@@ -200,8 +233,17 @@ void regDefSyscallHandlers()
 
     //SYS_YIELD HANDLER
     int handle_yield(uint32_t syscall, uint32_t *returnaddr, uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3, uint32_t arg4, uint32_t arg5){
+        (void)arg0;
+        (void)arg1;
+        (void)arg2;
+        (void)arg3;
+        (void)arg4;
+        (void)arg5;
         if(current_task){
+            int interrupted_syscall = inSyscall;
+            inSyscall = -1;
             trigger_schedule();
+            inSyscall = interrupted_syscall;
         }
         *returnaddr = 0;
         return 0;
@@ -372,10 +414,64 @@ void regDefSyscallHandlers()
     }
 
 
-    
+    // SYS_FORK Handler
+    int handle_fork(uint32_t syscall, uint32_t *returnaddr, uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3, uint32_t arg4, uint32_t arg5){
+        (void)syscall;
+        (void)arg0;
+        (void)arg1;
+        (void)arg2;
+        (void)arg3;
+        (void)arg4;
+        (void)arg5;
+        cpu_regs_syscall *frame = (cpu_regs_syscall *)
+            ((uintptr_t)returnaddr - __builtin_offsetof(cpu_regs_syscall, eax));
+        *returnaddr = (uint32_t)sys_fork(frame);
+        return 0;
+    }
+    syscall_handler_t *fork_handler = alloc_syscall_handler(handle_fork);
+    if(fork_handler == NULL){
+        serial_print("fork handler alloc is NULL\n");
+        return;
+    }
+
+    // SYS_EXECVE Handler
+    int handle_execve(uint32_t syscall, uint32_t *returnaddr, uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3, uint32_t arg4, uint32_t arg5){
+        (void)syscall;
+        (void)arg3;
+        (void)arg4;
+        (void)arg5;
+        cpu_regs_syscall *frame = (cpu_regs_syscall *)((uintptr_t)returnaddr - __builtin_offsetof(cpu_regs_syscall, eax));
+        *returnaddr = (uint32_t)sys_execve(
+            (const char *)(uintptr_t)arg0,
+            (char *const *)(uintptr_t)arg1,
+            (char *const *)(uintptr_t)arg2,
+            frame);
+        return 0;
+    }
+    syscall_handler_t *execve_handler = alloc_syscall_handler(handle_execve);
+    if(execve_handler == NULL){
+        serial_print("execve handler alloc is NULL\n");
+        return;
+    }
+
+    // SYS_WAIT4 Handler (waitpid ABI)
+    int handle_wait4(uint32_t syscall, uint32_t *returnaddr, uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3, uint32_t arg4, uint32_t arg5){
+        (void)syscall;
+        (void)arg3;
+        (void)arg4;
+        (void)arg5;
+        *returnaddr = (uint32_t)sys_waitpid((int)arg0, arg1, (int)arg2);
+        return 0;
+    }
+    syscall_handler_t *wait4_handler = alloc_syscall_handler(handle_wait4);
+    if(wait4_handler == NULL){
+        serial_print("wait4 handler alloc is NULL\n");
+        return;
+    }
 
 
     registerSyscallHandler(SYS_READ, read_handler);
+    registerSyscallHandler(SYS_GETDENTS, getdents_handler);
     registerSyscallHandler(SYS_WRITE, write_handler);
     registerSyscallHandler(SYS_OPEN, open_handler);
     registerSyscallHandler(SYS_CLOSE, close_handler);
@@ -386,5 +482,8 @@ void regDefSyscallHandlers()
     registerSyscallHandler(SYS_BRK, brk_handler);
     registerSyscallHandler(SYS_GETCWD, getcwd_handler);
     registerSyscallHandler(SYS_CHDIR, chdir_handler);
+    registerSyscallHandler(SYS_FORK, fork_handler);
+    registerSyscallHandler(SYS_EXECVE, execve_handler);
+    registerSyscallHandler(SYS_WAIT4, wait4_handler);
     return;
 }

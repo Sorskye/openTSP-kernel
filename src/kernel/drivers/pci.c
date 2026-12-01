@@ -181,7 +181,6 @@ void pci_read_bar(uint8_t bus, uint8_t device, uint8_t func, uint8_t bar_index, 
 // enumerate PCI devices and map structs to memory
 void pci_enumerate(void)
 {
-    serial_print("enumerating pci devices\n");
     int countdev = 0;
 
     for (uint16_t bus = 0; bus < 256; bus++) {
@@ -227,18 +226,14 @@ void pci_enumerate(void)
                 dev->class_code = class_code;
                 dev->subclass = subclass;
                 dev->prog_if = prog_if;
-                serial_print("PCI Device: %x:%x at %x:%x.%u\n", vendor2, device_id, bus, device, func);
+        
+                serial_print("[PCI] %s at: %x:%x at %x:%x.%u\n",pci_class_description(class_code, subclass), vendor2, device_id, bus, device, func);
 
                 for (int i=0; i < 6; i++){
                     pci_read_bar(bus, device, func, i, &dev->bars[i]);
 
                     if (dev->bars[i].type != PCI_BAR_UNUSED){
-                        serial_print("BAR%d: addr=%x size=%x type=%d\n",
-                            i,
-                            dev->bars[i].address,
-                            dev->bars[i].size,
-                            dev->bars[i].type
-                        );
+                        
 
                         if (dev->bars[i].type == PCI_BAR_MMIO64){
                             i++;
@@ -253,6 +248,6 @@ void pci_enumerate(void)
         }
     }
 
-    serial_print("%d PCI devices found\n", countdev);
+    serial_print("[PCI] %d PCI devices found\n", countdev);
     return;
 }

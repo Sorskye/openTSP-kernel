@@ -3,7 +3,7 @@
 #define KERNEL_H
 
 #include "types.h"
-#include "pmm.h" // for multiboot_info
+#include "multiboot.h"
 #include "boot.h"
 
 

@@ -6,9 +6,10 @@
 #include "task.h"
 #include "tty.h"
 #include "string.h"
-#include "fs.h"
+#include "ufs.h"
 #include "serial.h"
-#include "memory.h"
+#include "vmm.h"
+#include "syscall.h"
 // drivers
 
 
@@ -105,45 +106,47 @@ void printf(const char *fmt, ...) {
 
     if (current_task && current_task->tty) {
         tty_write_line(current_task->tty, out);
+        serial_print(out);
     }
 
     va_end(args);
 }
 
-
+int max(int a, int b) {
+    return (a > b) ? a : b;
+}
 
 int fopen(const char* path, size_t pathlen,char* flags){
-    return sys_open(path,pathlen,0);
+    return syscall_open(path, 0);
 }
 
 void fclose(int fd){
-    sys_close(fd);
+    syscall_close(fd);
 }
 
 char* fread(int fd, size_t* out_size) {
     if (out_size) *out_size = 0;
 
     if (fd < 0){
-        serial_print("fd less than zero\n");
+        serial_print("invalid FD given to fread\n");
         return NULL;
     }
 
-    file_t* file = current_process->fd_table[fd];
-    if (!file || !file->inode){
+    int size = 10;// syscall_filesize(fd);
+    if (size < 0) {
         serial_print("no file or file inode\n");
         return NULL;
     }
-    size_t size = file->inode->size;
 
-    char* buffer = kzalloc(size + 1);
+    char* buffer = kzalloc((size_t)size + 1);
     if (!buffer){
         serial_print("no buffer\n");
         return NULL;
     }
 
     size_t total = 0;
-    while (total < size) {
-        int n = sys_read(fd, buffer + total, size - total);
+    while (total < (size_t)size) {
+        int n = syscall_read(fd, buffer + total, (size_t)size - total);
         if (n <= 0) break;
         total += (size_t)n;
     }
@@ -162,7 +165,7 @@ char* fgets(int fd, char* buf, size_t max_len) {
     while (i < max_len - 1) {
         char c;
         //should be ssize_t
-        int n = sys_read(fd, &c, 1);
+        int n = syscall_read(fd, &c, 1);
 
         if (n <= 0) break; // EOF
 
