@@ -59,7 +59,7 @@ Implemented shell syntax includes simple `NAME=value` assignments, `$NAME` and `
 The parser recognizes `<`, `>`, and `>>` redirections for built-ins. Redirection is not a dependable file-editing facility: filesystem creation, truncation, append, relative-path, and access-mode handling are incomplete. Shell variables are internal to the shell; `export` marks them for an environment array, but that array is currently only scaffolding for external execution.
 
 
-```
+
 relative paths and external programs now work and can be used in bash
 
 Not implemented:  pipes, background jobs, `if`/`while`/`for`, globbing, command substitution, and a complete POSIX shell grammar. `PATH` is initialized to `/bin`
